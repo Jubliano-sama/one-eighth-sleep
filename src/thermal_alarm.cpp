@@ -17,11 +17,23 @@ static bool shouldShutoff = false;
 static float currentTarget = NAN;
 static unsigned long lastLogTime = 0;
 
+// Alarm pin (buzzer/vibration) state
+static bool alarmPinEnabled = false;
+static uint16_t alarmPinDuration = 60;   // seconds
+static uint8_t alarmPinSnooze = 5;       // minutes
+static bool alarmPinActive = false;
+static unsigned long alarmPinStartTime = 0;
+static bool alarmPinTriggeredToday = false;
+
 void thermal_alarm_init(void) {
     // Load from storage
     storage_get_thermal_alarm(&config.hour, &config.minute,
                               &config.targetTemp, &config.enabled);
     config.rampMinutes = THERMAL_ALARM_RAMP_MINUTES;
+
+    // Initialize alarm pin GPIO
+    pinMode(PIN_ALARM_OUT, OUTPUT);
+    digitalWrite(PIN_ALARM_OUT, LOW);
 
     Serial.printf("[ThermalAlarm] Initialized: %02d:%02d, %.1f°C, %s\n",
                   config.hour, config.minute, config.targetTemp,
@@ -53,28 +65,20 @@ void thermal_alarm_loop(void) {
         minutesDiff += 24 * 60;  // e.g., alarm at 23:00, current at 1:00 -> 2 hours after
     }
 
-    // Phase 1: Ramp period (20 min before alarm to alarm time)
+    // Phase 1: Step change period (20 min before alarm to alarm time)
+    // Immediately jump to alarm target temperature (no gradual ramp)
     if (minutesDiff > 0 && minutesDiff <= config.rampMinutes) {
         alarmActive = true;
         shouldShutoff = false;
 
-        // Calculate ramp progress (0.0 at start, 1.0 at alarm time)
-        float progress = 1.0f - ((float)minutesDiff / config.rampMinutes);
+        // Immediate step change to alarm target
+        currentTarget = config.targetTemp;
 
-        // Get current scheduled temperature (or use a default)
-        float startTemp = scheduler_get_current_target();
-        if (isnan(startTemp)) {
-            startTemp = TEMP_DEFAULT_TARGET;
-        }
-
-        // Interpolate temperature
-        currentTarget = startTemp + (config.targetTemp - startTemp) * progress;
-
-        // Log every 5 minutes to avoid spam
-        if (millis() - lastLogTime > 300000) {
-            lastLogTime = millis();
-            Serial.printf("[ThermalAlarm] Ramping: %.1f%% -> %.1f°C\n",
-                          progress * 100, currentTarget);
+        // Log once when alarm activates
+        static bool loggedActivation = false;
+        if (!loggedActivation) {
+            loggedActivation = true;
+            Serial.printf("[ThermalAlarm] Active: step change to %.1f°C\n", currentTarget);
         }
     }
     // Phase 2: Post-alarm active period (alarm time to 30 min after)
@@ -82,6 +86,24 @@ void thermal_alarm_loop(void) {
         alarmActive = true;
         shouldShutoff = false;
         currentTarget = config.targetTemp;
+
+        // Trigger alarm pin at exact wake time (if enabled and not already triggered today)
+        if (alarmPinEnabled && !alarmPinTriggeredToday && !alarmSnoozed) {
+            if (!alarmPinActive) {
+                alarmPinActive = true;
+                alarmPinStartTime = millis();
+                alarmPinTriggeredToday = true;
+                digitalWrite(PIN_ALARM_OUT, HIGH);
+                Serial.println("[ThermalAlarm] Alarm pin activated (wake time)");
+            }
+        }
+
+        // Turn off alarm pin after duration
+        if (alarmPinActive && (millis() - alarmPinStartTime >= alarmPinDuration * 1000UL)) {
+            alarmPinActive = false;
+            digitalWrite(PIN_ALARM_OUT, LOW);
+            Serial.println("[ThermalAlarm] Alarm pin deactivated (duration elapsed)");
+        }
 
         // Log every 5 minutes to avoid spam
         if (millis() - lastLogTime > 300000) {
@@ -106,9 +128,16 @@ void thermal_alarm_loop(void) {
         shouldShutoff = false;
         currentTarget = NAN;
 
-        // Reset snooze at midnight (check range to handle 30s interval)
+        // Turn off alarm pin if outside window
+        if (alarmPinActive) {
+            alarmPinActive = false;
+            digitalWrite(PIN_ALARM_OUT, LOW);
+        }
+
+        // Reset snooze and alarm pin trigger at midnight
         if (hour == 0 && minute < 2) {
             alarmSnoozed = false;
+            alarmPinTriggeredToday = false;
         }
     }
 }
@@ -158,5 +187,25 @@ void thermal_alarm_snooze(void) {
     alarmSnoozed = true;
     alarmActive = false;
     currentTarget = NAN;
-    Serial.println("[ThermalAlarm] Snoozed");
+
+    // Turn off alarm pin immediately
+    if (alarmPinActive) {
+        alarmPinActive = false;
+        digitalWrite(PIN_ALARM_OUT, LOW);
+    }
+
+    Serial.println("[ThermalAlarm] Snoozed (alarm pin dismissed)");
+}
+
+// Alarm pin configuration functions
+void thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze) {
+    alarmPinEnabled = enabled;
+    alarmPinDuration = duration;
+    alarmPinSnooze = snooze;
+    Serial.printf("[ThermalAlarm] Pin config: %s, %d sec, %d min snooze\n",
+                  enabled ? "enabled" : "disabled", duration, snooze);
+}
+
+bool thermal_alarm_is_pin_active(void) {
+    return alarmPinActive;
 }

@@ -128,9 +128,17 @@ void storage_get_timezone(char* tz, size_t maxLen) {
     tz[maxLen - 1] = '\0';
 }
 
-void storage_set_custom_profile(const CustomProfile* profile) {
+// Default profile names
+static const char* defaultProfileNames[MAX_PROFILES] = {
+    "Profile 1", "Profile 2", "Profile 3", "Profile 4", "Profile 5"
+};
+
+void storage_set_custom_profile(const CustomProfile* profile, uint8_t index) {
+    if (index >= MAX_PROFILES) return;
+
     JsonDocument doc;
 
+    doc["name"] = profile->name;
     doc["enabled"] = profile->enabled;
     doc["mode"] = (int)profile->mode;
     doc["bedtimeH"] = profile->bedtimeHour;
@@ -147,14 +155,21 @@ void storage_set_custom_profile(const CustomProfile* profile) {
 
     String json;
     serializeJson(doc, json);
-    prefs.putString("profile", json);
 
-    Serial.printf("[Storage] Custom profile saved: %d points, mode=%d\n",
-                  profile->pointCount, profile->mode);
+    char key[16];
+    snprintf(key, sizeof(key), "profile%d", index);
+    prefs.putString(key, json);
+
+    Serial.printf("[Storage] Profile %d '%s' saved: %d points, mode=%d\n",
+                  index, profile->name, profile->pointCount, profile->mode);
 }
 
-void storage_get_custom_profile(CustomProfile* profile) {
+void storage_get_custom_profile(CustomProfile* profile, uint8_t index) {
+    if (index >= MAX_PROFILES) index = 0;
+
     // Set defaults
+    strncpy(profile->name, defaultProfileNames[index], PROFILE_NAME_LEN - 1);
+    profile->name[PROFILE_NAME_LEN - 1] = '\0';
     profile->enabled = false;
     profile->mode = PROFILE_MODE_HOUR;
     profile->pointCount = 0;
@@ -163,16 +178,28 @@ void storage_get_custom_profile(CustomProfile* profile) {
     profile->wakeHour = 7;
     profile->wakeMinute = 0;
 
-    String json = prefs.getString("profile", "");
+    char key[16];
+    snprintf(key, sizeof(key), "profile%d", index);
+    String json = prefs.getString(key, "");
+
+    // Try legacy key for index 0
+    if (json.length() == 0 && index == 0) {
+        json = prefs.getString("profile", "");
+    }
+
     if (json.length() == 0) return;
 
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, json);
     if (err) {
-        Serial.printf("[Storage] Profile parse error: %s\n", err.c_str());
+        Serial.printf("[Storage] Profile %d parse error: %s\n", index, err.c_str());
         return;
     }
 
+    if (doc["name"].is<const char*>()) {
+        strncpy(profile->name, doc["name"] | defaultProfileNames[index], PROFILE_NAME_LEN - 1);
+        profile->name[PROFILE_NAME_LEN - 1] = '\0';
+    }
     profile->enabled = doc["enabled"] | false;
     profile->mode = (ProfileMode)(doc["mode"] | 0);
     profile->bedtimeHour = doc["bedtimeH"] | 22;
@@ -188,6 +215,15 @@ void storage_get_custom_profile(CustomProfile* profile) {
         profile->points[profile->pointCount].targetTemp = pt["temp"] | TEMP_DEFAULT_TARGET;
         profile->pointCount++;
     }
+}
+
+void storage_set_active_profile_index(uint8_t index) {
+    if (index >= MAX_PROFILES) index = 0;
+    prefs.putUChar("actprof", index);
+}
+
+uint8_t storage_get_active_profile_index(void) {
+    return prefs.getUChar("actprof", 0);
 }
 
 void storage_factory_reset(void) {

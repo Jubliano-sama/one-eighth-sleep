@@ -35,7 +35,11 @@ float thermal_alarm_get_target(void);
 // Check if alarm has completed and system should auto-shutoff
 bool thermal_alarm_should_shutoff(void);
 
-// Snooze the alarm (stop warming, resume schedule)
+// Snooze the alarm (stop warming, dismiss alarm pin)
 void thermal_alarm_snooze(void);
+
+// Alarm pin configuration (buzzer/vibration at wake time)
+void thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze);
+bool thermal_alarm_is_pin_active(void);
 
 #endif // THERMAL_ALARM_H

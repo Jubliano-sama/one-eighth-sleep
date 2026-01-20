@@ -2,16 +2,12 @@
 #include "scheduler.h"
 #include "config.h"
 
-static CustomProfile profile = {
-    .enabled = false,
-    .mode = PROFILE_MODE_HOUR,
-    .pointCount = 0,
-    .points = {},
-    .bedtimeHour = 22,
-    .bedtimeMinute = 0,
-    .wakeHour = 7,
-    .wakeMinute = 0
-};
+// All profiles stored in memory
+static CustomProfile profiles[MAX_PROFILES];
+static uint8_t activeProfileIndex = 0;
+
+// Pointer to currently active profile for convenience
+static CustomProfile* profile = &profiles[0];
 
 static float currentTarget = NAN;
 static float currentProgress = -1.0f;
@@ -24,8 +20,8 @@ static int timeToMinutes(int hour, int minute) {
 
 // Helper: calculate sleep session duration in minutes
 static int getSleepDurationMinutes(void) {
-    int bedtimeMin = timeToMinutes(profile.bedtimeHour, profile.bedtimeMinute);
-    int wakeMin = timeToMinutes(profile.wakeHour, profile.wakeMinute);
+    int bedtimeMin = timeToMinutes(profile->bedtimeHour, profile->bedtimeMinute);
+    int wakeMin = timeToMinutes(profile->wakeHour, profile->wakeMinute);
 
     // Handle overnight sleep (e.g., 22:00 to 07:00)
     if (wakeMin <= bedtimeMin) {
@@ -37,8 +33,8 @@ static int getSleepDurationMinutes(void) {
 
 // Helper: check if current time is within sleep window
 static bool isInSleepWindow(int currentMinutes, int* minutesIntoBed) {
-    int bedtimeMin = timeToMinutes(profile.bedtimeHour, profile.bedtimeMinute);
-    int wakeMin = timeToMinutes(profile.wakeHour, profile.wakeMinute);
+    int bedtimeMin = timeToMinutes(profile->bedtimeHour, profile->bedtimeMinute);
+    int wakeMin = timeToMinutes(profile->wakeHour, profile->wakeMinute);
 
     // Handle overnight sleep
     if (wakeMin <= bedtimeMin) {
@@ -74,22 +70,22 @@ static float interpolateTemp(float progress, uint8_t time1, float temp1, uint8_t
 
 // Calculate target for hour-based mode
 static float calculateHourBasedTarget(int hour) {
-    if (profile.pointCount == 0) return NAN;
-    if (profile.pointCount == 1) return profile.points[0].targetTemp;
+    if (profile->pointCount == 0) return NAN;
+    if (profile->pointCount == 1) return profile->points[0].targetTemp;
 
     // Sort points by time (they should already be sorted, but be safe)
     // Find surrounding points for current hour
     int prevIdx = -1;
     int nextIdx = -1;
 
-    for (uint8_t i = 0; i < profile.pointCount; i++) {
-        if (profile.points[i].timeValue <= hour) {
+    for (uint8_t i = 0; i < profile->pointCount; i++) {
+        if (profile->points[i].timeValue <= hour) {
             prevIdx = i;
         }
     }
 
-    for (uint8_t i = 0; i < profile.pointCount; i++) {
-        if (profile.points[i].timeValue > hour) {
+    for (uint8_t i = 0; i < profile->pointCount; i++) {
+        if (profile->points[i].timeValue > hour) {
             nextIdx = i;
             break;
         }
@@ -98,17 +94,17 @@ static float calculateHourBasedTarget(int hour) {
     // Handle wrap-around (e.g., between 23:00 and 02:00)
     if (prevIdx == -1) {
         // Current hour is before first point, wrap to last point
-        prevIdx = profile.pointCount - 1;
+        prevIdx = profile->pointCount - 1;
     }
     if (nextIdx == -1) {
         // Current hour is after last point, wrap to first point
         nextIdx = 0;
     }
 
-    uint8_t prevTime = profile.points[prevIdx].timeValue;
-    float prevTemp = profile.points[prevIdx].targetTemp;
-    uint8_t nextTime = profile.points[nextIdx].timeValue;
-    float nextTemp = profile.points[nextIdx].targetTemp;
+    uint8_t prevTime = profile->points[prevIdx].timeValue;
+    float prevTemp = profile->points[prevIdx].targetTemp;
+    uint8_t nextTime = profile->points[nextIdx].timeValue;
+    float nextTemp = profile->points[nextIdx].targetTemp;
 
     // Handle wrap-around interpolation
     int adjustedHour = hour;
@@ -132,22 +128,27 @@ static float calculateHourBasedTarget(int hour) {
 }
 
 // Calculate target for percentage-based mode
+// Handles edge cases: if progress exceeds 100%, continue with last temp
 static float calculatePercentBasedTarget(float progressPercent) {
-    if (profile.pointCount == 0) return NAN;
-    if (profile.pointCount == 1) return profile.points[0].targetTemp;
+    if (profile->pointCount == 0) return NAN;
+    if (profile->pointCount == 1) return profile->points[0].targetTemp;
+
+    // Clamp progress to reasonable range, but allow going past 100%
+    // (this handles wake time being after profile end - continue with last temp)
+    if (progressPercent < 0) progressPercent = 0;
 
     // Progress is 0-100, points have timeValue as 0-100
     int prevIdx = -1;
     int nextIdx = -1;
 
-    for (uint8_t i = 0; i < profile.pointCount; i++) {
-        if (profile.points[i].timeValue <= progressPercent) {
+    for (uint8_t i = 0; i < profile->pointCount; i++) {
+        if (profile->points[i].timeValue <= progressPercent) {
             prevIdx = i;
         }
     }
 
-    for (uint8_t i = 0; i < profile.pointCount; i++) {
-        if (profile.points[i].timeValue > progressPercent) {
+    for (uint8_t i = 0; i < profile->pointCount; i++) {
+        if (profile->points[i].timeValue > progressPercent) {
             nextIdx = i;
             break;
         }
@@ -156,18 +157,19 @@ static float calculatePercentBasedTarget(float progressPercent) {
     // Handle edge cases
     if (prevIdx == -1) {
         // Before first point - use first point's temp
-        return profile.points[0].targetTemp;
+        return profile->points[0].targetTemp;
     }
     if (nextIdx == -1) {
-        // After last point - use last point's temp
-        return profile.points[profile.pointCount - 1].targetTemp;
+        // After last point (or past 100%) - use last point's temp
+        // This handles the case where wake time extends past the profile end
+        return profile->points[profile->pointCount - 1].targetTemp;
     }
 
     // Interpolate between points
-    uint8_t prevPercent = profile.points[prevIdx].timeValue;
-    float prevTemp = profile.points[prevIdx].targetTemp;
-    uint8_t nextPercent = profile.points[nextIdx].timeValue;
-    float nextTemp = profile.points[nextIdx].targetTemp;
+    uint8_t prevPercent = profile->points[prevIdx].timeValue;
+    float prevTemp = profile->points[prevIdx].targetTemp;
+    uint8_t nextPercent = profile->points[nextIdx].timeValue;
+    float nextTemp = profile->points[nextIdx].targetTemp;
 
     if (nextPercent == prevPercent) {
         return prevTemp;
@@ -178,22 +180,32 @@ static float calculatePercentBasedTarget(float progressPercent) {
 }
 
 void custom_profile_init(void) {
-    storage_get_custom_profile(&profile);
+    // Load all profiles from storage
+    for (uint8_t i = 0; i < MAX_PROFILES; i++) {
+        storage_get_custom_profile(&profiles[i], i);
+    }
 
-    Serial.printf("[CustomProfile] Initialized: %s, mode=%s, %d points\n",
-                  profile.enabled ? "enabled" : "disabled",
-                  profile.mode == PROFILE_MODE_HOUR ? "hour" : "percent",
-                  profile.pointCount);
+    // Load active profile index
+    activeProfileIndex = storage_get_active_profile_index();
+    if (activeProfileIndex >= MAX_PROFILES) activeProfileIndex = 0;
+    profile = &profiles[activeProfileIndex];
 
-    if (profile.mode == PROFILE_MODE_PERCENT) {
+    Serial.printf("[CustomProfile] Initialized %d profiles, active=%d '%s'\n",
+                  MAX_PROFILES, activeProfileIndex, profile->name);
+    Serial.printf("[CustomProfile] Active profile: %s, mode=%s, %d points\n",
+                  profile->enabled ? "enabled" : "disabled",
+                  profile->mode == PROFILE_MODE_HOUR ? "hour" : "percent",
+                  profile->pointCount);
+
+    if (profile->mode == PROFILE_MODE_PERCENT) {
         Serial.printf("[CustomProfile] Sleep window: %02d:%02d - %02d:%02d\n",
-                      profile.bedtimeHour, profile.bedtimeMinute,
-                      profile.wakeHour, profile.wakeMinute);
+                      profile->bedtimeHour, profile->bedtimeMinute,
+                      profile->wakeHour, profile->wakeMinute);
     }
 }
 
 void custom_profile_loop(void) {
-    if (!profile.enabled || profile.pointCount == 0) {
+    if (!profile->enabled || profile->pointCount == 0) {
         currentTarget = NAN;
         currentProgress = -1.0f;
         return;
@@ -203,7 +215,7 @@ void custom_profile_loop(void) {
     scheduler_get_time(&hour, &minute, &second);
     int currentMinutes = timeToMinutes(hour, minute);
 
-    if (profile.mode == PROFILE_MODE_HOUR) {
+    if (profile->mode == PROFILE_MODE_HOUR) {
         // Hour-based: always active, use current hour
         currentTarget = calculateHourBasedTarget(hour);
         currentProgress = hour / 24.0f;  // Just for display
@@ -213,6 +225,8 @@ void custom_profile_loop(void) {
         if (isInSleepWindow(currentMinutes, &minutesIntoBed)) {
             int sleepDuration = getSleepDurationMinutes();
             currentProgress = (float)minutesIntoBed / sleepDuration;
+            // Note: progress can exceed 1.0 if wake time is past the profile's last point
+            // calculatePercentBasedTarget handles this by returning the last point's temp
             float progressPercent = currentProgress * 100.0f;
             currentTarget = calculatePercentBasedTarget(progressPercent);
         } else {
@@ -225,7 +239,7 @@ void custom_profile_loop(void) {
     // Log periodically (every 5 minutes) when active
     if (!isnan(currentTarget) && millis() - lastLogTime > 300000) {
         lastLogTime = millis();
-        if (profile.mode == PROFILE_MODE_PERCENT) {
+        if (profile->mode == PROFILE_MODE_PERCENT) {
             Serial.printf("[CustomProfile] Progress: %.1f%%, target: %.1f°C\n",
                           currentProgress * 100, currentTarget);
         } else {
@@ -235,22 +249,51 @@ void custom_profile_loop(void) {
     }
 }
 
-void custom_profile_set(const CustomProfile* cfg) {
-    profile = *cfg;
-    storage_set_custom_profile(cfg);
+void custom_profile_set(const CustomProfile* cfg, uint8_t index) {
+    if (index >= MAX_PROFILES) index = 0;
 
-    Serial.printf("[CustomProfile] Set: %s, mode=%s, %d points\n",
-                  profile.enabled ? "enabled" : "disabled",
-                  profile.mode == PROFILE_MODE_HOUR ? "hour" : "percent",
-                  profile.pointCount);
+    profiles[index] = *cfg;
+    storage_set_custom_profile(cfg, index);
+
+    Serial.printf("[CustomProfile] Set profile %d '%s': %s, mode=%s, %d points\n",
+                  index, cfg->name,
+                  cfg->enabled ? "enabled" : "disabled",
+                  cfg->mode == PROFILE_MODE_HOUR ? "hour" : "percent",
+                  cfg->pointCount);
+
+    // Update active profile pointer if this is the active one
+    if (index == activeProfileIndex) {
+        profile = &profiles[index];
+    }
 }
 
-void custom_profile_get(CustomProfile* cfg) {
-    *cfg = profile;
+void custom_profile_get(CustomProfile* cfg, uint8_t index) {
+    if (index >= MAX_PROFILES) index = 0;
+    *cfg = profiles[index];
+}
+
+void custom_profile_set_active(uint8_t index) {
+    if (index >= MAX_PROFILES) index = 0;
+    activeProfileIndex = index;
+    profile = &profiles[index];
+    storage_set_active_profile_index(index);
+
+    Serial.printf("[CustomProfile] Switched to profile %d '%s'\n",
+                  index, profile->name);
+}
+
+uint8_t custom_profile_get_active(void) {
+    return activeProfileIndex;
+}
+
+void custom_profile_get_all(CustomProfile* outProfiles) {
+    for (uint8_t i = 0; i < MAX_PROFILES; i++) {
+        outProfiles[i] = profiles[i];
+    }
 }
 
 bool custom_profile_is_active(void) {
-    return profile.enabled && !isnan(currentTarget);
+    return profile->enabled && !isnan(currentTarget);
 }
 
 float custom_profile_get_target(void) {

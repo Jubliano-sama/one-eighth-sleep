@@ -10,9 +10,16 @@ void custom_profile_init(void);
 // Update the profile (called periodically)
 void custom_profile_loop(void);
 
-// Set/get profile configuration
-void custom_profile_set(const CustomProfile* profile);
-void custom_profile_get(CustomProfile* profile);
+// Set/get profile configuration (by index, 0-4)
+void custom_profile_set(const CustomProfile* profile, uint8_t index);
+void custom_profile_get(CustomProfile* profile, uint8_t index);
+
+// Get/set active profile index
+void custom_profile_set_active(uint8_t index);
+uint8_t custom_profile_get_active(void);
+
+// Get all profiles (for UI listing)
+void custom_profile_get_all(CustomProfile* profiles);
 
 // Check if profile is active and should override other sources
 bool custom_profile_is_active(void);

@@ -24,6 +24,7 @@ typedef enum {
 
 static OperatingMode currentMode = MODE_OFF;
 static unsigned long sessionStartTime = 0;  // For auto-shutoff after 12 hours
+static unsigned long lastActivityTime = 0;  // Heartbeat: updated on target change or session start
 
 // Forward declarations
 static void setupRoutes(void);
@@ -40,6 +41,8 @@ static void handleFactoryReset(AsyncWebServerRequest* request);
 static void handleGetHistory(AsyncWebServerRequest* request);
 static void handleGetProfile(AsyncWebServerRequest* request);
 static void handleSetProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
+static void handleGetProfiles(AsyncWebServerRequest* request);
+static void handleSetActiveProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
 
 // Embedded HTML page
 static const char index_html[] PROGMEM = R"rawliteral(
@@ -169,6 +172,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <div class="temp-target">Target: <span id="targetTemp">--</span>°C</div>
             </div>
             <button class="power-btn" id="powerBtn" onclick="togglePower()">Start Sleep</button>
+            <div style="display:flex; gap:10px; margin-top:10px">
+                <button class="btn" style="flex:1; background:#3d2c1f; color:#a89080" onclick="openProfileEditorModal()">Profiles</button>
+                <button class="btn" style="flex:1; background:#3d2c1f; color:#a89080" onclick="openSettingsModal()">Settings</button>
+            </div>
         </div>
 
         <div class="card session-card" id="sessionCard" style="display:none">
@@ -193,42 +200,69 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <span class="status-label">Auto-off</span>
                 <span class="status-value" id="sessionAutoOff">--</span>
             </div>
-            <a class="edit-profile-link" onclick="showProfileEditor()">Edit custom profile...</a>
+            <a class="edit-profile-link" onclick="openProfileEditorModal()">Edit custom profile...</a>
         </div>
 
-        <div class="card profile-editor" id="profileEditor">
-            <h2>Custom Profile Editor</h2>
-            <p class="profile-desc">Create up to 8 temperature points. Use hour-based for fixed times, or percentage-based to adapt to your sleep schedule.</p>
-
-            <div class="mode-toggle">
-                <button id="modeHour" class="active" onclick="setProfileMode(0)">Hour-based</button>
-                <button id="modePercent" onclick="setProfileMode(1)">Percentage</button>
-            </div>
-
-            <div class="sleep-times" id="sleepTimes" style="display:none">
-                <div>
-                    <label>Bedtime</label>
-                    <div class="time-inputs">
-                        <input type="number" id="bedtimeHour" min="0" max="23" value="22">
-                        <span>:</span>
-                        <input type="number" id="bedtimeMin" min="0" max="59" value="0">
-                    </div>
+        <!-- Profile Editor Modal -->
+        <div class="modal-overlay" id="profileEditorModal" style="display:none">
+            <div class="modal" style="max-width:500px">
+                <div class="modal-header">
+                    <h2>Profile Editor</h2>
+                    <button class="modal-close" onclick="closeProfileEditorModal()">&times;</button>
                 </div>
-                <div>
-                    <label>Wake time</label>
-                    <div class="time-inputs">
-                        <input type="number" id="wakeHour" min="0" max="23" value="7">
-                        <span>:</span>
-                        <input type="number" id="wakeMin" min="0" max="59" value="0">
+                <div class="modal-body">
+                    <p class="profile-desc">Create up to 12 temperature points. Use hour-based for fixed times, or percentage-based to adapt to your sleep schedule.</p>
+
+                    <div class="input-group" style="margin:15px 0">
+                        <label>Select Profile</label>
+                        <select id="profileSelect" onchange="loadProfile(this.value)">
+                            <option value="0">Profile 1</option>
+                            <option value="1">Profile 2</option>
+                            <option value="2">Profile 3</option>
+                            <option value="3">Profile 4</option>
+                            <option value="4">Profile 5</option>
+                        </select>
                     </div>
+
+                    <div class="input-group" style="margin-bottom:15px">
+                        <label>Profile Name</label>
+                        <input type="text" id="profileName" maxlength="15" placeholder="Profile name">
+                    </div>
+
+                    <div class="mode-toggle">
+                        <button id="modeHour" class="active" onclick="setProfileMode(0)">Hour-based</button>
+                        <button id="modePercent" onclick="setProfileMode(1)">Percentage</button>
+                    </div>
+
+                    <div class="sleep-times" id="sleepTimes" style="display:none">
+                        <div>
+                            <label>Bedtime</label>
+                            <div class="time-inputs">
+                                <input type="number" id="bedtimeHour" min="0" max="23" value="22">
+                                <span>:</span>
+                                <input type="number" id="bedtimeMin" min="0" max="59" value="0">
+                            </div>
+                        </div>
+                        <div>
+                            <label>Wake time</label>
+                            <div class="time-inputs">
+                                <input type="number" id="wakeHour" min="0" max="23" value="7">
+                                <span>:</span>
+                                <input type="number" id="wakeMin" min="0" max="59" value="0">
+                            </div>
+                        </div>
+                    </div>
+
+                    <canvas class="profile-preview" id="profilePreview"></canvas>
+
+                    <div id="profilePoints"></div>
+                    <button class="add-point-btn" onclick="addProfilePoint()">+ Add Temperature Point</button>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-secondary" onclick="closeProfileEditorModal()">Cancel</button>
+                    <button class="btn" onclick="saveProfile(); closeProfileEditorModal()">Save Profile</button>
                 </div>
             </div>
-
-            <canvas class="profile-preview" id="profilePreview"></canvas>
-
-            <div id="profilePoints"></div>
-            <button class="add-point-btn" onclick="addProfilePoint()">+ Add Temperature Point</button>
-            <button class="btn" onclick="saveProfile()">Save Custom Profile</button>
         </div>
 
         <div class="card">
@@ -296,28 +330,62 @@ static const char index_html[] PROGMEM = R"rawliteral(
         </div>
 
         <div class="card">
-            <h2>PID Tuning</h2>
-            <p class="profile-desc">Adjust PID controller gains. Higher Kp = faster response, Ki = eliminate steady-state error, Kd = reduce overshoot.</p>
-            <div class="input-row">
-                <div class="input-group">
-                    <label>Kp</label>
-                    <input type="number" id="pidKp" step="1" value="50">
-                </div>
-                <div class="input-group">
-                    <label>Ki</label>
-                    <input type="number" id="pidKi" step="0.1" value="0.5">
-                </div>
-                <div class="input-group">
-                    <label>Kd</label>
-                    <input type="number" id="pidKd" step="1" value="10">
-                </div>
-            </div>
-            <button class="btn" onclick="savePid()">Save PID Settings</button>
-        </div>
-
-        <div class="card">
             <h2>Advanced</h2>
             <button class="btn btn-danger" onclick="factoryReset()">Factory Reset</button>
+        </div>
+
+        <!-- Settings Modal -->
+        <div class="modal-overlay" id="settingsModal" style="display:none">
+            <div class="modal" style="max-width:500px">
+                <div class="modal-header">
+                    <h2>Settings</h2>
+                    <button class="modal-close" onclick="closeSettingsModal()">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <div class="modal-step">
+                        <h3>PID Controller</h3>
+                        <div class="input-row">
+                            <div class="input-group"><label>Kp</label><input type="number" id="pidKp" step="1" value="50"></div>
+                            <div class="input-group"><label>Ki</label><input type="number" id="pidKi" step="0.1" value="0.5"></div>
+                            <div class="input-group"><label>Kd</label><input type="number" id="pidKd" step="1" value="10"></div>
+                        </div>
+                    </div>
+                    <div class="modal-step">
+                        <h3>Thermal Alarm</h3>
+                        <div class="input-row">
+                            <div class="input-group"><label>Pre-alarm (min)</label><input type="number" id="settingAlarmPreMin" min="5" max="60" value="20"></div>
+                            <div class="input-group"><label>Auto-off (min)</label><input type="number" id="settingAlarmShutoffMin" min="10" max="60" value="30"></div>
+                        </div>
+                    </div>
+                    <div class="modal-step">
+                        <h3>Alarm Pin (Buzzer)</h3>
+                        <p class="step-desc">Optional GPIO for external buzzer/vibration at wake time</p>
+                        <label class="checkbox-row" style="margin-bottom:10px">
+                            <input type="checkbox" id="settingAlarmPinEnabled">
+                            <span>Enable alarm pin</span>
+                        </label>
+                        <div class="input-row">
+                            <div class="input-group"><label>Duration (sec)</label><input type="number" id="settingAlarmPinDuration" min="5" max="300" value="60"></div>
+                            <div class="input-group"><label>Snooze (min)</label><input type="number" id="settingAlarmPinSnooze" min="1" max="30" value="5"></div>
+                        </div>
+                    </div>
+                    <div class="modal-step">
+                        <h3>Session</h3>
+                        <div class="input-group"><label>Auto-shutoff (hours)</label><input type="number" id="settingAutoShutoffHrs" min="1" max="24" value="12"></div>
+                    </div>
+                    <div class="modal-step" style="border-bottom:none">
+                        <h3>Temperature Limits</h3>
+                        <div class="input-row">
+                            <div class="input-group"><label>Min (°C)</label><input type="number" id="settingTempMin" min="5" max="20" step="0.5" value="10"></div>
+                            <div class="input-group"><label>Max (°C)</label><input type="number" id="settingTempMax" min="25" max="45" step="0.5" value="40"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-secondary" onclick="closeSettingsModal()">Cancel</button>
+                    <button class="btn" onclick="saveAllSettings()">Save Settings</button>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -346,12 +414,14 @@ static const char index_html[] PROGMEM = R"rawliteral(
                         <span id="modalTempValue" style="color:#f5a623;font-size:18px;margin-left:10px">20.0°C</span>
                     </div>
                     <div id="customConfig" class="profile-config" style="display:none">
+                        <label>Select Profile</label>
+                        <select id="modalProfileSelect" style="margin-bottom:10px;width:100%" onchange="updateProfileSummary()"></select>
                         <div class="profile-summary" id="profileSummary">Loading profile...</div>
                     </div>
                 </div>
-                <div class="modal-step" id="wakeTimeStep" style="display:none">
+                <div class="modal-step">
                     <h3>2. Set Wake Time</h3>
-                    <p class="step-desc">Your profile uses percentage-based timing. Set your wake time:</p>
+                    <p class="step-desc" id="wakeTimeDesc">When do you plan to wake up?</p>
                     <div class="modal-time-inputs">
                         <input type="number" id="modalWakeHour" min="0" max="23" value="7">
                         <span style="color:#a89080">:</span>
@@ -367,8 +437,9 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     <div id="modalAlarmConfig" class="alarm-config" style="display:none">
                         <label>Warm to</label>
                         <input type="number" id="modalAlarmTemp" min="18" max="30" step="0.5" value="22">
-                        <span style="color:#a89080">°C at wake time</span>
+                        <span style="color:#a89080">°C</span>
                     </div>
+                    <p class="step-desc" style="margin-top:10px">Warming starts 20 min before wake time.</p>
                 </div>
             </div>
             <div class="modal-footer">
@@ -388,11 +459,14 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         // Custom profile state (for editor)
         let customProfile = {
+            index: 0,
+            name: 'Profile 1',
             mode: 0,  // 0=hour, 1=percent
             bedtimeHour: 22, bedtimeMinute: 0,
             wakeHour: 7, wakeMinute: 0,
             points: []
         };
+        let allProfiles = [];  // Cache of all profile names
 
         async function fetchStatus() {
             try {
@@ -521,20 +595,47 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         // Modal functions
+        let modalSelectedProfileIndex = 0;
+
         function openSleepModal() {
             sleepModalProfile = 'steady';
             document.getElementById('optSteady').classList.add('active');
             document.getElementById('optCustom').classList.remove('active');
             document.getElementById('steadyConfig').style.display = 'block';
             document.getElementById('customConfig').style.display = 'none';
-            document.getElementById('wakeTimeStep').style.display = 'none';
+            updateWakeTimeDesc();
 
-            // Load current custom profile data
-            fetch(API + '/api/profile')
+            // Load all profiles for modal selector
+            fetch(API + '/api/profiles')
+                .then(r => r.json())
+                .then(data => {
+                    const profiles = data.filter(p => p.index !== undefined);
+                    const select = document.getElementById('modalProfileSelect');
+                    select.innerHTML = '';
+                    profiles.forEach(p => {
+                        if (p.pointCount > 0) {  // Only show profiles with points
+                            const opt = document.createElement('option');
+                            opt.value = p.index;
+                            opt.textContent = p.name;
+                            if (p.isActive) opt.selected = true;
+                            select.appendChild(opt);
+                        }
+                    });
+                    if (select.options.length === 0) {
+                        const opt = document.createElement('option');
+                        opt.value = '-1';
+                        opt.textContent = 'No profiles configured';
+                        select.appendChild(opt);
+                    }
+                    modalSelectedProfileIndex = parseInt(select.value);
+                    // Load the selected profile data
+                    return fetch(API + '/api/profile?index=' + modalSelectedProfileIndex);
+                })
                 .then(r => r.json())
                 .then(data => {
                     customProfileData = data;
                     updateProfileSummary();
+                    updateWakeTimeDesc();
                 });
 
             // Load current alarm settings
@@ -561,20 +662,47 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('optCustom').classList.toggle('active', profile === 'custom');
             document.getElementById('steadyConfig').style.display = profile === 'steady' ? 'block' : 'none';
             document.getElementById('customConfig').style.display = profile === 'custom' ? 'block' : 'none';
-            updateWakeTimeVisibility();
+            updateWakeTimeDesc();
         }
 
-        function updateWakeTimeVisibility() {
-            const showWakeTime = sleepModalProfile === 'custom' &&
-                                 customProfileData &&
-                                 customProfileData.mode === 1;
-            document.getElementById('wakeTimeStep').style.display = showWakeTime ? 'block' : 'none';
+        function updateWakeTimeDesc() {
+            const desc = document.getElementById('wakeTimeDesc');
+            if (sleepModalProfile === 'custom' && customProfileData && customProfileData.mode === 1) {
+                desc.textContent = 'Your profile uses percentage-based timing. This sets your wake time for both the profile and alarm.';
+            } else {
+                desc.textContent = 'When do you plan to wake up? Used for thermal alarm timing.';
+            }
         }
 
         function updateProfileSummary() {
+            const select = document.getElementById('modalProfileSelect');
+            const selectedIndex = parseInt(select.value);
+            const el = document.getElementById('profileSummary');
+
+            if (selectedIndex < 0) {
+                el.innerHTML = '<p>No profiles configured.</p><p><a href="#" onclick="closeSleepModal();showProfileEditor();">Create one now</a></p>';
+                return;
+            }
+
+            // If selection changed, fetch new profile data
+            if (selectedIndex !== modalSelectedProfileIndex) {
+                modalSelectedProfileIndex = selectedIndex;
+                fetch(API + '/api/profile?index=' + selectedIndex)
+                    .then(r => r.json())
+                    .then(data => {
+                        customProfileData = data;
+                        renderProfileSummary();
+                        updateWakeTimeDesc();
+                    });
+            } else {
+                renderProfileSummary();
+            }
+        }
+
+        function renderProfileSummary() {
             const el = document.getElementById('profileSummary');
             if (!customProfileData || !customProfileData.points || customProfileData.points.length === 0) {
-                el.innerHTML = '<p>No custom profile configured.</p><p><a href="#" onclick="closeSleepModal();showProfileEditor();">Create one now</a></p>';
+                el.innerHTML = '<p>This profile has no temperature points.</p><p><a href="#" onclick="closeSleepModal();showProfileEditor();">Edit profile</a></p>';
                 return;
             }
 
@@ -605,7 +733,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     body: JSON.stringify({ target: temp })
                 });
                 // Disable custom profile
-                if (customProfileData) {
+                if (customProfileData && customProfileData.index !== undefined) {
                     await fetch(API + '/api/profile', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -613,8 +741,14 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     });
                 }
             } else {
-                // Enable custom profile with wake time update if percentage mode
-                const profileUpdate = { ...customProfileData, enabled: true };
+                // Enable selected custom profile with wake time update if percentage mode
+                const selectedIndex = parseInt(document.getElementById('modalProfileSelect').value);
+                if (selectedIndex < 0) {
+                    alert('Please create a profile first');
+                    return;
+                }
+
+                const profileUpdate = { ...customProfileData, enabled: true, setActive: true };
                 if (customProfileData && customProfileData.mode === 1) {
                     profileUpdate.wakeHour = parseInt(document.getElementById('modalWakeHour').value);
                     profileUpdate.wakeMinute = parseInt(document.getElementById('modalWakeMin').value);
@@ -659,9 +793,20 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('modalTempValue').textContent = parseFloat(e.target.value).toFixed(1) + '°C';
         });
 
-        function showProfileEditor() {
-            document.getElementById('profileEditor').classList.add('visible');
+        // Profile Editor Modal functions
+        function openProfileEditorModal() {
+            document.getElementById('profileEditorModal').style.display = 'flex';
             fetchProfile();
+            setTimeout(() => drawProfilePreview(), 100);
+        }
+
+        function closeProfileEditorModal() {
+            document.getElementById('profileEditorModal').style.display = 'none';
+        }
+
+        // Compatibility wrapper
+        function showProfileEditor() {
+            openProfileEditorModal();
         }
 
         function setProfileMode(mode) {
@@ -674,8 +819,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         function addProfilePoint() {
-            if (customProfile.points.length >= 8) {
-                alert('Maximum 8 points allowed');
+            if (customProfile.points.length >= 12) {
+                alert('Maximum 12 points allowed');
                 return;
             }
             const defaultTime = customProfile.mode === 0 ? 22 : 0;
@@ -804,10 +949,33 @@ static const char index_html[] PROGMEM = R"rawliteral(
             });
         }
 
-        async function fetchProfile() {
+        async function fetchProfiles() {
             try {
-                const res = await fetch(API + '/api/profile');
+                const res = await fetch(API + '/api/profiles');
                 const data = await res.json();
+                allProfiles = data.filter(p => p.index !== undefined);
+
+                // Update profile selector dropdown
+                const select = document.getElementById('profileSelect');
+                select.innerHTML = '';
+                allProfiles.forEach(p => {
+                    const opt = document.createElement('option');
+                    opt.value = p.index;
+                    opt.textContent = p.name + (p.pointCount > 0 ? ' (' + p.pointCount + ' pts)' : ' (empty)');
+                    select.appendChild(opt);
+                });
+            } catch (e) {
+                console.error('Profiles fetch failed:', e);
+            }
+        }
+
+        async function loadProfile(index) {
+            try {
+                const res = await fetch(API + '/api/profile?index=' + index);
+                const data = await res.json();
+
+                customProfile.index = data.index || 0;
+                customProfile.name = data.name || 'Profile ' + (data.index + 1);
                 customProfile.mode = data.mode || 0;
                 customProfile.bedtimeHour = data.bedtimeHour || 22;
                 customProfile.bedtimeMinute = data.bedtimeMinute || 0;
@@ -815,6 +983,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 customProfile.wakeMinute = data.wakeMinute || 0;
                 customProfile.points = (data.points || []).map(p => ({ time: p.time, temp: p.temp }));
 
+                document.getElementById('profileSelect').value = customProfile.index;
+                document.getElementById('profileName').value = customProfile.name;
                 document.getElementById('bedtimeHour').value = customProfile.bedtimeHour;
                 document.getElementById('bedtimeMin').value = customProfile.bedtimeMinute;
                 document.getElementById('wakeHour').value = customProfile.wakeHour;
@@ -826,7 +996,13 @@ static const char index_html[] PROGMEM = R"rawliteral(
             }
         }
 
+        async function fetchProfile() {
+            await fetchProfiles();
+            await loadProfile(0);
+        }
+
         async function saveProfile() {
+            customProfile.name = document.getElementById('profileName').value || ('Profile ' + (customProfile.index + 1));
             customProfile.bedtimeHour = parseInt(document.getElementById('bedtimeHour').value);
             customProfile.bedtimeMinute = parseInt(document.getElementById('bedtimeMin').value);
             customProfile.wakeHour = parseInt(document.getElementById('wakeHour').value);
@@ -836,6 +1012,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
+                    index: customProfile.index,
+                    name: customProfile.name,
                     enabled: true,
                     mode: customProfile.mode,
                     bedtimeHour: customProfile.bedtimeHour,
@@ -845,7 +1023,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     points: customProfile.points
                 })
             });
-            alert('Custom profile saved!');
+
+            // Refresh profiles list to update dropdown
+            await fetchProfiles();
+            alert('Profile "' + customProfile.name + '" saved!');
         }
 
         async function saveWifi() {
@@ -904,9 +1085,63 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 if (data.timezone) {
                     document.getElementById('timezone').value = data.timezone;
                 }
+                if (data.alarm) {
+                    document.getElementById('settingAlarmPreMin').value = data.alarm.preMinutes || 20;
+                    document.getElementById('settingAlarmShutoffMin').value = data.alarm.shutoffMinutes || 30;
+                    document.getElementById('settingAlarmPinEnabled').checked = data.alarm.pinEnabled || false;
+                    document.getElementById('settingAlarmPinDuration').value = data.alarm.pinDuration || 60;
+                    document.getElementById('settingAlarmPinSnooze').value = data.alarm.pinSnooze || 5;
+                }
+                if (data.session) {
+                    document.getElementById('settingAutoShutoffHrs').value = data.session.autoShutoffHours || 12;
+                }
+                if (data.tempLimits) {
+                    document.getElementById('settingTempMin').value = data.tempLimits.min || 10;
+                    document.getElementById('settingTempMax').value = data.tempLimits.max || 40;
+                }
             } catch (e) {
                 console.error('Settings fetch failed:', e);
             }
+        }
+
+        // Settings modal functions
+        function openSettingsModal() {
+            fetchSettings();
+            document.getElementById('settingsModal').style.display = 'flex';
+        }
+
+        function closeSettingsModal() {
+            document.getElementById('settingsModal').style.display = 'none';
+        }
+
+        async function saveAllSettings() {
+            await fetch(API + '/api/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    pid: {
+                        kp: parseFloat(document.getElementById('pidKp').value),
+                        ki: parseFloat(document.getElementById('pidKi').value),
+                        kd: parseFloat(document.getElementById('pidKd').value)
+                    },
+                    alarm: {
+                        preMinutes: parseInt(document.getElementById('settingAlarmPreMin').value),
+                        shutoffMinutes: parseInt(document.getElementById('settingAlarmShutoffMin').value),
+                        pinEnabled: document.getElementById('settingAlarmPinEnabled').checked,
+                        pinDuration: parseInt(document.getElementById('settingAlarmPinDuration').value),
+                        pinSnooze: parseInt(document.getElementById('settingAlarmPinSnooze').value)
+                    },
+                    session: {
+                        autoShutoffHours: parseInt(document.getElementById('settingAutoShutoffHrs').value)
+                    },
+                    tempLimits: {
+                        min: parseFloat(document.getElementById('settingTempMin').value),
+                        max: parseFloat(document.getElementById('settingTempMax').value)
+                    }
+                })
+            });
+            closeSettingsModal();
+            alert('Settings saved!');
         }
 
         // Temperature chart
@@ -1085,6 +1320,13 @@ static void setupRoutes(void) {
     server.on("/api/profile", HTTP_POST, [](AsyncWebServerRequest* request) {},
         NULL, handleSetProfile);
 
+    // API: Get all profiles
+    server.on("/api/profiles", HTTP_GET, handleGetProfiles);
+
+    // API: Set active profile
+    server.on("/api/profiles/active", HTTP_POST, [](AsyncWebServerRequest* request) {},
+        NULL, handleSetActiveProfile);
+
     // 404 handler
     server.onNotFound([](AsyncWebServerRequest* request) {
         request->send(404, "application/json", "{\"error\":\"Not found\"}");
@@ -1142,10 +1384,13 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     scheduler_get_timezone(tz, sizeof(tz));
     doc["timezone"] = tz;
 
-    // Custom profile status
+    // Custom profile status (active profile)
+    uint8_t activeIdx = custom_profile_get_active();
     CustomProfile profile;
-    custom_profile_get(&profile);
+    custom_profile_get(&profile, activeIdx);
     doc["profile"]["active"] = custom_profile_is_active();
+    doc["profile"]["index"] = activeIdx;
+    doc["profile"]["name"] = profile.name;
     doc["profile"]["mode"] = (int)profile.mode;
     doc["profile"]["wakeHour"] = profile.wakeHour;
     doc["profile"]["wakeMinute"] = profile.wakeMinute;
@@ -1170,6 +1415,8 @@ static void handleSetTarget(AsyncWebServerRequest* request, uint8_t* data, size_
         float target = doc["target"];
         pid_set_setpoint(target);
         storage_set_target_temp(target);
+        lastActivityTime = millis();  // Ping: reset auto-shutoff timer
+        Serial.println("[WebServer] Target changed - activity ping recorded");
         request->send(200, "application/json", "{\"success\":true}");
     } else {
         request->send(400, "application/json", "{\"error\":\"Missing target\"}");
@@ -1192,9 +1439,15 @@ static void handleSetMode(AsyncWebServerRequest* request, uint8_t* data, size_t 
         // Track session start for auto-shutoff
         if (newMode == MODE_ON && currentMode == MODE_OFF) {
             sessionStartTime = millis();
+            lastActivityTime = millis();  // Ping: starting session counts as activity
             Serial.println("[WebServer] Session started - 12h auto-shutoff active");
         } else if (newMode == MODE_OFF) {
+            // Stopping session = IMMEDIATE shutoff (no lingering heat)
             sessionStartTime = 0;
+            lastActivityTime = 0;  // Clear activity to prevent restart
+            actuators_enable(false);
+            pid_enable(false);
+            Serial.println("[WebServer] Session stopped - heating disabled immediately");
         }
 
         currentMode = newMode;
@@ -1399,18 +1652,27 @@ static void handleGetHistory(AsyncWebServerRequest* request) {
 static void handleGetProfile(AsyncWebServerRequest* request) {
     JsonDocument doc;
 
-    CustomProfile profile;
-    custom_profile_get(&profile);
+    // Check for index parameter
+    uint8_t profileIndex = custom_profile_get_active();
+    if (request->hasParam("index")) {
+        profileIndex = request->getParam("index")->value().toInt();
+        if (profileIndex >= MAX_PROFILES) profileIndex = 0;
+    }
 
+    CustomProfile profile;
+    custom_profile_get(&profile, profileIndex);
+
+    doc["index"] = profileIndex;
+    doc["name"] = profile.name;
     doc["enabled"] = profile.enabled;
     doc["mode"] = (int)profile.mode;
     doc["bedtimeHour"] = profile.bedtimeHour;
     doc["bedtimeMinute"] = profile.bedtimeMinute;
     doc["wakeHour"] = profile.wakeHour;
     doc["wakeMinute"] = profile.wakeMinute;
-    doc["active"] = custom_profile_is_active();
-    doc["progress"] = custom_profile_get_progress();
-    doc["currentTarget"] = custom_profile_get_target();
+    doc["isActive"] = (profileIndex == custom_profile_get_active()) && custom_profile_is_active();
+    doc["progress"] = (profileIndex == custom_profile_get_active()) ? custom_profile_get_progress() : -1.0f;
+    doc["currentTarget"] = (profileIndex == custom_profile_get_active()) ? custom_profile_get_target() : NAN;
 
     JsonArray points = doc["points"].to<JsonArray>();
     for (uint8_t i = 0; i < profile.pointCount; i++) {
@@ -1434,7 +1696,23 @@ static void handleSetProfile(AsyncWebServerRequest* request, uint8_t* data, size
         return;
     }
 
+    // Get profile index (default to active profile)
+    uint8_t profileIndex = doc["index"] | custom_profile_get_active();
+    if (profileIndex >= MAX_PROFILES) profileIndex = 0;
+
     CustomProfile profile;
+
+    // If name is provided, copy it; otherwise use existing or default
+    if (doc["name"].is<const char*>()) {
+        strncpy(profile.name, doc["name"], PROFILE_NAME_LEN - 1);
+        profile.name[PROFILE_NAME_LEN - 1] = '\0';
+    } else {
+        // Get existing name
+        CustomProfile existing;
+        custom_profile_get(&existing, profileIndex);
+        strncpy(profile.name, existing.name, PROFILE_NAME_LEN);
+    }
+
     profile.enabled = doc["enabled"] | false;
     profile.mode = (ProfileMode)(doc["mode"] | 0);
     profile.bedtimeHour = doc["bedtimeHour"] | 22;
@@ -1451,9 +1729,63 @@ static void handleSetProfile(AsyncWebServerRequest* request, uint8_t* data, size
         profile.pointCount++;
     }
 
-    custom_profile_set(&profile);
+    custom_profile_set(&profile, profileIndex);
+
+    // If setActive is true, also make this the active profile
+    if (doc["setActive"] | false) {
+        custom_profile_set_active(profileIndex);
+    }
 
     request->send(200, "application/json", "{\"success\":true}");
+}
+
+static void handleGetProfiles(AsyncWebServerRequest* request) {
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+
+    uint8_t activeIdx = custom_profile_get_active();
+
+    for (uint8_t i = 0; i < MAX_PROFILES; i++) {
+        CustomProfile profile;
+        custom_profile_get(&profile, i);
+
+        JsonObject obj = arr.add<JsonObject>();
+        obj["index"] = i;
+        obj["name"] = profile.name;
+        obj["enabled"] = profile.enabled;
+        obj["mode"] = (int)profile.mode;
+        obj["pointCount"] = profile.pointCount;
+        obj["isActive"] = (i == activeIdx);
+    }
+
+    doc["activeIndex"] = activeIdx;
+
+    String response;
+    serializeJson(doc, response);
+    request->send(200, "application/json", response);
+}
+
+static void handleSetActiveProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+    (void)index; (void)total;
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, data, len);
+
+    if (err) {
+        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+        return;
+    }
+
+    if (doc["index"].is<int>()) {
+        uint8_t profileIndex = doc["index"];
+        if (profileIndex >= MAX_PROFILES) {
+            request->send(400, "application/json", "{\"error\":\"Invalid profile index\"}");
+            return;
+        }
+        custom_profile_set_active(profileIndex);
+        request->send(200, "application/json", "{\"success\":true}");
+    } else {
+        request->send(400, "application/json", "{\"error\":\"Missing index\"}");
+    }
 }
 
 // Export mode getter for main control loop
@@ -1468,11 +1800,12 @@ void web_server_set_mode(OperatingMode mode) {
     currentMode = mode;
 }
 
-// Session start time for auto-shutoff
-unsigned long web_server_get_session_start(void) {
-    return sessionStartTime;
+// Last activity time for heartbeat auto-shutoff
+unsigned long web_server_get_last_activity(void) {
+    return lastActivityTime;
 }
 
-void web_server_set_session_start(unsigned long startTime) {
-    sessionStartTime = startTime;
+void web_server_ping_activity(void) {
+    lastActivityTime = millis();
+    Serial.println("[WebServer] Activity ping recorded");
 }

@@ -24,6 +24,9 @@
 // Status LED
 #define PIN_STATUS_LED      8
 
+// Alarm output (optional buzzer/vibration - HIGH at wake time)
+#define PIN_ALARM_OUT       21  // GPIO21 for alarm buzzer/vibration
+
 // I2C for OLED Display
 #define PIN_I2C_SDA         0   // I2C data
 #define PIN_I2C_SCL         1   // I2C clock

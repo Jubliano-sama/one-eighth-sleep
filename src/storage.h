@@ -5,7 +5,9 @@
 #include "scheduler.h"
 
 // Custom temperature profile
-#define MAX_PROFILE_POINTS 8
+#define MAX_PROFILE_POINTS 12
+#define MAX_PROFILES 5
+#define PROFILE_NAME_LEN 16
 
 typedef enum {
     PROFILE_MODE_HOUR = 0,      // Time points are hours (0-23)
@@ -18,6 +20,7 @@ typedef struct {
 } ProfilePoint;
 
 typedef struct {
+    char name[PROFILE_NAME_LEN]; // Profile name
     bool enabled;
     ProfileMode mode;
     uint8_t pointCount;
@@ -60,9 +63,11 @@ void storage_get_thermal_alarm(uint8_t* hour, uint8_t* minute, float* targetTemp
 void storage_set_timezone(const char* tz);
 void storage_get_timezone(char* tz, size_t maxLen);
 
-// Custom temperature profile
-void storage_set_custom_profile(const CustomProfile* profile);
-void storage_get_custom_profile(CustomProfile* profile);
+// Custom temperature profiles (supports up to MAX_PROFILES)
+void storage_set_custom_profile(const CustomProfile* profile, uint8_t index);
+void storage_get_custom_profile(CustomProfile* profile, uint8_t index);
+void storage_set_active_profile_index(uint8_t index);
+uint8_t storage_get_active_profile_index(void);
 
 // Factory reset - clear all stored data
 void storage_factory_reset(void);

@@ -40,26 +40,14 @@ void scheduler_loop(void);
 
 // Add/update/remove schedule entries
 bool scheduler_add_entry(const ScheduleEntry* entry);
-bool scheduler_update_entry(size_t index, const ScheduleEntry* entry);
-bool scheduler_remove_entry(size_t index);
 void scheduler_clear_all(void);
 
 // Get entries
 size_t scheduler_get_entry_count(void);
 bool scheduler_get_entry(size_t index, ScheduleEntry* entry);
-void scheduler_get_all_entries(ScheduleEntry* entries, size_t* count);
 
-// Check if schedule is active (vs manual mode)
-bool scheduler_is_active(void);
-void scheduler_set_active(bool active);
-
-// Get current scheduled target (NAN if no active schedule)
-float scheduler_get_current_target(void);
-
-// Time management
-void scheduler_set_time(int hour, int minute, int second, int day, int month, int year);
+// Time management (used by other modules)
 void scheduler_get_time(int* hour, int* minute, int* second);
-DayOfWeek scheduler_get_day_of_week(void);
 
 // Sync time with NTP
 bool scheduler_sync_ntp(void);

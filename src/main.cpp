@@ -21,8 +21,7 @@ typedef enum {
 // External declarations from web_server.cpp
 extern OperatingMode web_server_get_mode(void);
 extern void web_server_set_mode(OperatingMode mode);
-extern void web_server_set_session_start(unsigned long startTime);
-extern unsigned long web_server_get_session_start(void);
+extern unsigned long web_server_get_last_activity(void);
 
 // Task handles
 static TaskHandle_t tempTaskHandle = NULL;
@@ -225,66 +224,69 @@ static void pidTask(void* parameter) {
     TickType_t lastWakeTime = xTaskGetTickCount();
 
     while (true) {
-        float temp = temperature_get();
+        float currentTemp = temperature_get();
         OperatingMode mode = web_server_get_mode();
 
-        // Check for pump failure
+        // === SHUTOFF CHECKS (all in one place) ===
+        
+        // Check pump failure
         if (pump_has_failed() && !pumpFailure) {
             pumpFailure = true;
-            Serial.println("[PIDTask] Pump failure - stopping system");
+            Serial.println("[Control] Pump failure - stopping system");
         }
 
-        // Auto-shutoff after 12 hours
-        unsigned long sessionStart = web_server_get_session_start();
-        if (mode == MODE_ON && sessionStart > 0) {
-            if ((millis() - sessionStart) >= AUTO_SHUTOFF_MS) {
-                Serial.println("[PIDTask] Auto-shutoff after 12 hours");
+        // Check auto-shutoff: requires periodic "ping" (target change, session start) to stay active
+        // If no activity within configured time, shut off heating as a safety measure
+        unsigned long lastActivity = web_server_get_last_activity();
+        if (mode == MODE_ON && lastActivity > 0) {
+            if ((millis() - lastActivity) >= AUTO_SHUTOFF_MS) {
+                Serial.println("[Control] Heartbeat timeout - no activity, shutting off");
                 web_server_set_mode(MODE_OFF);
                 mode = MODE_OFF;
             }
         }
 
-        // Thermal alarm auto-shutoff (30 min after alarm time)
+        // Check thermal alarm auto-shutoff (30 min after wake time)
         if (mode == MODE_ON && thermal_alarm_should_shutoff()) {
-            Serial.println("[PIDTask] Thermal alarm auto-shutoff");
+            Serial.println("[Control] Thermal alarm auto-shutoff");
             web_server_set_mode(MODE_OFF);
             mode = MODE_OFF;
         }
 
-        if (mode == MODE_OFF || safetyTripped || pumpFailure || isnan(temp)) {
-            // Disable everything
+        // === SYSTEM OFF / ERROR STATE ===
+        if (mode == MODE_OFF || safetyTripped || pumpFailure || isnan(currentTemp)) {
             actuators_enable(false);
             pid_enable(false);
-        } else {
-            // Determine target temperature
-            // Priority: 1. Custom profile, 2. Thermal alarm, 3. Schedule, 4. Manual setpoint
-            float target = pid_get_setpoint();
-
-            // Check for custom profile override (highest priority when active)
-            float profileTarget = custom_profile_get_target();
-            if (!isnan(profileTarget)) {
-                target = profileTarget;
-                pid_set_setpoint(target);
+        } 
+        // === SYSTEM ON - RESOLVE TARGET TEMPERATURE ===
+        else {
+            // Priority order (first non-NaN wins):
+            //   1. Thermal Alarm (wake-up warming overrides everything)
+            //   2. Custom Profile (if active)
+            //   3. Manual target (fallback)
+            
+            float targetTemp = NAN;
+            
+            // Priority 1: Thermal alarm
+            float alarmTarget = thermal_alarm_get_target();
+            if (!isnan(alarmTarget)) {
+                targetTemp = alarmTarget;
             }
-            // Check for thermal alarm override
+            // Priority 2: Custom profile
             else {
-                float alarmTarget = thermal_alarm_get_target();
-                if (!isnan(alarmTarget)) {
-                    target = alarmTarget;
-                    pid_set_setpoint(target);
-                }
-                // Check for schedule override (if not in thermal alarm)
-                else if (scheduler_is_active()) {
-                    float schedTarget = scheduler_get_current_target();
-                    if (!isnan(schedTarget)) {
-                        target = schedTarget;
-                        pid_set_setpoint(target);
-                    }
+                float profileTarget = custom_profile_get_target();
+                if (!isnan(profileTarget)) {
+                    targetTemp = profileTarget;
                 }
             }
+            // Priority 3: Manual target (always valid, never NaN)
+            if (isnan(targetTemp)) {
+                targetTemp = pid_get_setpoint();
+            }
 
-            // Run control loop
-            controlLoop(temp);
+            // Apply target and run control
+            pid_set_setpoint(targetTemp);
+            controlLoop(currentTemp);
         }
 
         // Run at fixed interval
