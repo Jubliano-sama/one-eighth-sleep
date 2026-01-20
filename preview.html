@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Eight Sleep DIY - Simulation</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1a1512; color: #eee; min-height: 100vh; }
+        .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+        h1 { text-align: center; margin-bottom: 10px; color: #f5a623; }
+        .sim-badge { text-align: center; color: #ffaa00; font-size: 12px; margin-bottom: 20px; }
+        .card { background: #2d2318; border-radius: 16px; padding: 20px; margin-bottom: 20px; }
+        .card h2 { font-size: 14px; color: #a89080; margin-bottom: 15px; text-transform: uppercase; letter-spacing: 1px; }
+        .temp-display { text-align: center; padding: 20px 0; }
+        .temp-value { font-size: 64px; font-weight: 300; }
+        .temp-unit { font-size: 24px; color: #a89080; }
+        .temp-target { color: #f5a623; font-size: 18px; margin-top: 10px; }
+        .session-info { color: #a89080; font-size: 14px; margin-top: 5px; }
+        .system-time { text-align: center; color: #a89080; font-size: 12px; margin-bottom: 10px; }
+        .alarm-active { background: #f5a623; color: #1a1512; padding: 10px 15px; border-radius: 8px; text-align: center; margin-bottom: 15px; font-weight: 600; display: none; }
+        .power-btn { width: 100%; padding: 20px; border: none; border-radius: 12px; font-size: 20px; cursor: pointer; background: #3d2c1f; color: #fff; transition: all 0.3s; margin-top: 15px; }
+        .power-btn.active { background: #f5a623; color: #1a1512; }
+        .power-btn:hover { opacity: 0.8; }
+        .slider-container { margin: 20px 0; }
+        .slider { width: 100%; height: 8px; border-radius: 4px; background: #3d2c1f; outline: none; -webkit-appearance: none; }
+        .slider::-webkit-slider-thumb { -webkit-appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #f5a623; cursor: pointer; }
+        .status-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #3d2c1f; }
+        .status-row:last-child { border-bottom: none; }
+        .status-label { color: #a89080; }
+        .status-value { font-weight: 500; }
+        .status-value.on { color: #8bc34a; }
+        .status-value.off { color: #ff6b6b; }
+        .status-value.warning { color: #ffaa00; }
+        .warning-banner { background: #ff4444; color: #fff; padding: 15px; border-radius: 10px; margin-bottom: 20px; text-align: center; display: none; }
+        .input-group { margin-bottom: 15px; }
+        .input-group label { display: block; color: #a89080; margin-bottom: 5px; font-size: 14px; }
+        .input-group input, .input-group select { width: 100%; padding: 12px; border: none; border-radius: 8px; background: #3d2c1f; color: #fff; font-size: 16px; }
+        .input-row { display: flex; gap: 10px; }
+        .input-row .input-group { flex: 1; }
+        .btn { width: 100%; padding: 15px; border: none; border-radius: 10px; font-size: 16px; cursor: pointer; background: #f5a623; color: #1a1512; font-weight: 600; }
+        .btn:hover { opacity: 0.9; }
+        .btn-danger { background: #ff4444; color: #fff; }
+        .btn-small { padding: 8px 15px; font-size: 12px; width: auto; }
+        .toggle { position: relative; width: 50px; height: 26px; }
+        .toggle input { opacity: 0; width: 0; height: 0; }
+        .toggle-slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background: #3d2c1f; border-radius: 26px; transition: 0.3s; }
+        .toggle-slider:before { position: absolute; content: ""; height: 20px; width: 20px; left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: 0.3s; }
+        .toggle input:checked + .toggle-slider { background: #f5a623; }
+        .toggle input:checked + .toggle-slider:before { transform: translateX(24px); }
+        .profile-btn { flex: 1; padding: 12px 8px; border: 2px solid #3d2c1f; border-radius: 8px; background: transparent; color: #a89080; cursor: pointer; font-size: 12px; transition: all 0.3s; }
+        .profile-btn.active { border-color: #f5a623; color: #f5a623; }
+        .profile-btn:hover { border-color: #f5a623; }
+        .profile-grid { display: flex; gap: 8px; margin-top: 15px; }
+        .time-input { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+        .time-input input { width: 60px; text-align: center; }
+        .chart-container { position: relative; height: 200px; margin-top: 10px; }
+        #tempChart { width: 100%; height: 100%; }
+        .chart-legend { display: flex; gap: 20px; justify-content: center; margin-top: 10px; font-size: 12px; }
+        .legend-item { display: flex; align-items: center; gap: 5px; }
+        .legend-dot { width: 10px; height: 10px; border-radius: 50%; }
+        .profile-desc { font-size: 12px; color: #7a6a5a; margin-top: 10px; line-height: 1.4; }
+        .sim-controls { background: #3d2c1f; border-radius: 10px; padding: 15px; margin-bottom: 20px; }
+        .sim-controls h3 { color: #ffaa00; font-size: 12px; margin-bottom: 10px; }
+        .sim-row { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
+        .sim-row label { color: #a89080; font-size: 12px; width: 100px; }
+        .sim-row input { flex: 1; }
+        .profile-editor { display: none; }
+        .profile-editor.visible { display: block; }
+        .profile-point { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; padding: 10px; background: #3d2c1f; border-radius: 8px; }
+        .profile-point input { width: 60px; text-align: center; }
+        .profile-point .remove-btn { background: #ff4444; color: white; border: none; border-radius: 4px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+        .profile-point .remove-btn:hover { opacity: 0.8; }
+        .add-point-btn { background: transparent; border: 2px dashed #3d2c1f; border-radius: 8px; padding: 10px; width: 100%; color: #a89080; cursor: pointer; margin-bottom: 15px; }
+        .add-point-btn:hover { border-color: #f5a623; color: #f5a623; }
+        .mode-toggle { display: flex; gap: 10px; margin-bottom: 15px; }
+        .mode-toggle button { flex: 1; padding: 10px; border: 2px solid #3d2c1f; border-radius: 8px; background: transparent; color: #a89080; cursor: pointer; }
+        .mode-toggle button.active { border-color: #f5a623; color: #f5a623; }
+        .profile-preview { height: 120px; background: #1a1512; border-radius: 8px; margin-bottom: 15px; width: 100%; }
+        .sleep-times { display: flex; gap: 15px; margin-bottom: 15px; }
+        .sleep-times > div { flex: 1; }
+        .sleep-times label { display: block; color: #a89080; font-size: 12px; margin-bottom: 5px; }
+        .sleep-times .time-inputs { display: flex; gap: 5px; align-items: center; }
+        .sleep-times input { width: 50px; text-align: center; }
+        .modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.85); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+        .modal { background: #2d2318; border-radius: 16px; width: 90%; max-width: 400px; max-height: 90vh; overflow-y: auto; }
+        .modal-header { display: flex; justify-content: space-between; align-items: center; padding: 20px; border-bottom: 1px solid #3d2c1f; }
+        .modal-header h2 { margin: 0; color: #f5a623; font-size: 18px; }
+        .modal-close { background: none; border: none; color: #a89080; font-size: 28px; cursor: pointer; line-height: 1; }
+        .modal-body { padding: 20px; }
+        .modal-step { margin-bottom: 20px; padding-bottom: 20px; border-bottom: 1px solid #3d2c1f; }
+        .modal-step:last-child { border-bottom: none; margin-bottom: 0; }
+        .modal-step h3 { color: #f5a623; font-size: 14px; margin-bottom: 15px; }
+        .step-desc { color: #a89080; font-size: 12px; margin-bottom: 10px; }
+        .profile-options { display: flex; gap: 10px; margin-bottom: 15px; }
+        .profile-option { flex: 1; padding: 15px 10px; border: 2px solid #3d2c1f; border-radius: 12px; background: transparent; color: #a89080; cursor: pointer; text-align: center; }
+        .profile-option .icon { font-size: 24px; display: block; margin-bottom: 5px; }
+        .profile-option.active { border-color: #f5a623; color: #f5a623; }
+        .profile-config { margin-top: 15px; }
+        .profile-config label { color: #a89080; font-size: 12px; display: block; margin-bottom: 8px; }
+        .profile-summary { background: #1a1512; padding: 12px; border-radius: 8px; font-size: 12px; color: #a89080; line-height: 1.6; }
+        .profile-summary a { color: #f5a623; }
+        .modal-time-inputs { display: flex; gap: 5px; align-items: center; }
+        .modal-time-inputs input { width: 60px; text-align: center; }
+        .checkbox-row { display: flex; align-items: center; gap: 10px; cursor: pointer; color: #eee; }
+        .checkbox-row input[type="checkbox"] { width: 20px; height: 20px; accent-color: #f5a623; }
+        .alarm-config { margin-top: 15px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .alarm-config label { color: #a89080; font-size: 12px; }
+        .alarm-config input { width: 70px; text-align: center; }
+        .modal-footer { padding: 20px; border-top: 1px solid #3d2c1f; display: flex; gap: 10px; }
+        .modal-footer .btn { flex: 1; }
+        .btn-secondary { background: #3d2c1f; color: #a89080; }
+        .session-card { border: 2px solid #f5a623; }
+        .edit-profile-link { color: #f5a623; font-size: 12px; text-decoration: underline; cursor: pointer; margin-top: 10px; display: inline-block; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Eight Sleep DIY</h1>
+        <div class="sim-badge">SIMULATION MODE - 1 second = 1 minute real time</div>
+
+        <div class="sim-controls">
+            <h3>SIMULATION CONTROLS</h3>
+            <div class="sim-row">
+                <label>Room Temp:</label>
+                <input type="range" id="roomTemp" min="15" max="30" value="22" step="0.5">
+                <span id="roomTempVal">22°C</span>
+            </div>
+            <div class="sim-row">
+                <label>Simulate:</label>
+                <button class="btn btn-small" onclick="simPumpFail()">Pump Failure</button>
+                <button class="btn btn-small" onclick="simPumpRecover()">Pump Recover</button>
+            </div>
+            <div class="sim-row">
+                <label>Set Time:</label>
+                <input type="number" id="simSetHour" min="0" max="23" value="22" style="width:60px">
+                <span>:</span>
+                <input type="number" id="simSetMin" min="0" max="59" value="0" style="width:60px">
+                <button class="btn btn-small" onclick="setSimTime()">Set</button>
+            </div>
+        </div>
+
+        <div class="warning-banner" id="pumpWarning">Pump Failure Detected - System Disabled</div>
+
+        <div class="card">
+            <h2>Temperature Control</h2>
+            <div class="system-time" id="systemTime">22:00</div>
+            <div class="alarm-active" id="alarmActive">Wake-Up Warming Active</div>
+            <div class="temp-display">
+                <span class="temp-value" id="currentTemp">22.0</span>
+                <span class="temp-unit">°C</span>
+                <div class="temp-target">Target: <span id="targetTemp">19.0</span>°C</div>
+            </div>
+            <button class="power-btn" id="powerBtn" onclick="togglePower()">Start Sleep</button>
+        </div>
+
+        <div class="card session-card" id="sessionCard" style="display:none">
+            <h2>Current Session</h2>
+            <div class="status-row">
+                <span class="status-label">Profile</span>
+                <span class="status-value" id="sessionProfile">--</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Current Target</span>
+                <span class="status-value" id="sessionTarget">--</span>
+            </div>
+            <div class="status-row" id="sessionWakeRow" style="display:none">
+                <span class="status-label">Wake Time</span>
+                <span class="status-value" id="sessionWake">--</span>
+            </div>
+            <div class="status-row" id="sessionAlarmRow" style="display:none">
+                <span class="status-label">Wake-Up Warming</span>
+                <span class="status-value" id="sessionAlarm">--</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Auto-off</span>
+                <span class="status-value" id="sessionAutoOff">--</span>
+            </div>
+            <a class="edit-profile-link" onclick="showProfileEditor()">Edit custom profile...</a>
+        </div>
+
+        <div class="card profile-editor" id="profileEditor">
+            <h2>Custom Profile Editor</h2>
+            <p class="profile-desc">Create up to 8 temperature points. Use hour-based for fixed times, or percentage-based to adapt to your sleep schedule.</p>
+
+            <div class="mode-toggle">
+                <button id="modeHour" class="active" onclick="setProfileMode(0)">Hour-based</button>
+                <button id="modePercent" onclick="setProfileMode(1)">Percentage</button>
+            </div>
+
+            <div class="sleep-times" id="sleepTimes" style="display:none">
+                <div>
+                    <label>Bedtime</label>
+                    <div class="time-inputs">
+                        <input type="number" id="bedtimeHour" min="0" max="23" value="22">
+                        <span>:</span>
+                        <input type="number" id="bedtimeMin" min="0" max="59" value="0">
+                    </div>
+                </div>
+                <div>
+                    <label>Wake time</label>
+                    <div class="time-inputs">
+                        <input type="number" id="wakeHour" min="0" max="23" value="7">
+                        <span>:</span>
+                        <input type="number" id="wakeMin" min="0" max="59" value="0">
+                    </div>
+                </div>
+            </div>
+
+            <canvas class="profile-preview" id="profilePreview"></canvas>
+
+            <div id="profilePoints"></div>
+            <button class="add-point-btn" onclick="addProfilePoint()">+ Add Temperature Point</button>
+            <button class="btn" onclick="saveProfile()">Save Custom Profile</button>
+        </div>
+
+        <div class="card">
+            <h2>System Status</h2>
+            <div class="status-row">
+                <span class="status-label">Peltier</span>
+                <span class="status-value" id="peltierStatus">Off</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Fan</span>
+                <span class="status-value" id="fanStatus">Off</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Pump</span>
+                <span class="status-value" id="pumpStatus">Off</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Sim Elapsed</span>
+                <span class="status-value" id="simTime">0:00</span>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>Temperature History</h2>
+            <div class="chart-container">
+                <canvas id="tempChart"></canvas>
+            </div>
+            <div class="chart-legend">
+                <div class="legend-item"><div class="legend-dot" style="background:#f5a623"></div>Actual</div>
+                <div class="legend-item"><div class="legend-dot" style="background:#8bc34a"></div>Target</div>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>PID Tuning</h2>
+            <p class="profile-desc">Adjust PID controller gains. Higher Kp = faster response, Ki = eliminate steady-state error, Kd = reduce overshoot.</p>
+            <div class="input-row">
+                <div class="input-group">
+                    <label>Kp</label>
+                    <input type="number" id="pidKp" step="1" value="50">
+                </div>
+                <div class="input-group">
+                    <label>Ki</label>
+                    <input type="number" id="pidKi" step="0.1" value="0.5">
+                </div>
+                <div class="input-group">
+                    <label>Kd</label>
+                    <input type="number" id="pidKd" step="1" value="10">
+                </div>
+            </div>
+            <button class="btn" onclick="alert('PID saved! (simulation)')">Save PID Settings</button>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="sleepModal" style="display:none">
+        <div class="modal">
+            <div class="modal-header">
+                <h2>Start Sleep Session</h2>
+                <button class="modal-close" onclick="closeSleepModal()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="modal-step">
+                    <h3>1. Choose Profile</h3>
+                    <div class="profile-options">
+                        <button class="profile-option active" id="optSteady" onclick="selectSleepProfile('steady')">
+                            <span class="icon">🌡️</span>
+                            <span>Steady Temp</span>
+                        </button>
+                        <button class="profile-option" id="optCustom" onclick="selectSleepProfile('custom')">
+                            <span class="icon">📈</span>
+                            <span>Custom Profile</span>
+                        </button>
+                    </div>
+                    <div id="steadyConfig" class="profile-config">
+                        <label>Target Temperature</label>
+                        <input type="range" class="slider" id="modalTempSlider" min="15" max="30" step="0.5" value="20">
+                        <span id="modalTempValue" style="color:#f5a623;font-size:18px;margin-left:10px">20.0°C</span>
+                    </div>
+                    <div id="customConfig" class="profile-config" style="display:none">
+                        <div class="profile-summary" id="profileSummary">Loading profile...</div>
+                    </div>
+                </div>
+                <div class="modal-step" id="wakeTimeStep" style="display:none">
+                    <h3>2. Set Wake Time</h3>
+                    <p class="step-desc">Your profile uses percentage-based timing. Set your wake time:</p>
+                    <div class="modal-time-inputs">
+                        <input type="number" id="modalWakeHour" min="0" max="23" value="7">
+                        <span style="color:#a89080">:</span>
+                        <input type="number" id="modalWakeMin" min="0" max="59" value="0">
+                    </div>
+                </div>
+                <div class="modal-step">
+                    <h3>3. Wake-Up Warming</h3>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="modalAlarmEnabled" onchange="toggleModalAlarmConfig()">
+                        <span>Enable thermal alarm</span>
+                    </label>
+                    <div id="modalAlarmConfig" class="alarm-config" style="display:none">
+                        <label>Warm to</label>
+                        <input type="number" id="modalAlarmTemp" min="18" max="30" step="0.5" value="22">
+                        <span style="color:#a89080">°C at wake time</span>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" onclick="closeSleepModal()">Cancel</button>
+                <button class="btn" onclick="startSleepSession()">Start Sleep</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Simulation state
+        let sim = {
+            isOn: false,
+            currentTemp: 22.0,
+            targetTemp: 19.0,
+            roomTemp: 22.0,
+            pumpRpm: 0,
+            pumpFailed: false,
+            fanOn: false,
+            pumpOn: false,
+            peltierMode: 0,  // 0=off, 1=heat, 2=cool
+            peltierDuty: 0,
+            sessionStart: 0,
+            simMinutes: 22 * 60,  // Start at 22:00
+            elapsedMinutes: 0,
+            history: [],
+            alarm: {
+                enabled: false,
+                hour: 7,
+                minute: 0,
+                targetTemp: 22,
+                active: false
+            }
+        };
+
+        // PID-like control constants
+        const KP = 50;
+        const THERMAL_MASS = 0.3;
+        const MAX_HISTORY = 120;
+        const ALARM_RAMP_MINUTES = 20;
+        const ALARM_SHUTOFF_MINUTES = 30;
+
+        // Modal state
+        let sleepModalProfile = 'steady';
+        let sessionType = 'steady';  // What type of session is running
+
+        // Custom profile state
+        let customProfile = {
+            mode: 0,  // 0=hour, 1=percent
+            bedtimeHour: 22, bedtimeMinute: 0,
+            wakeHour: 7, wakeMinute: 0,
+            points: []
+        };
+
+        function setSimTime() {
+            const h = parseInt(document.getElementById('simSetHour').value);
+            const m = parseInt(document.getElementById('simSetMin').value);
+            sim.simMinutes = h * 60 + m;
+        }
+
+        function simPumpFail() {
+            sim.pumpFailed = true;
+            sim.peltierMode = 0;
+            sim.peltierDuty = 0;
+        }
+
+        function simPumpRecover() {
+            sim.pumpFailed = false;
+        }
+
+        function togglePower() {
+            if (sim.isOn) {
+                // Stop immediately
+                sim.isOn = false;
+                sim.sessionStart = 0;
+                sim.peltierMode = 0;
+                sim.peltierDuty = 0;
+                sim.fanOn = false;
+                sim.pumpOn = false;
+                sim.pumpRpm = 0;
+                updateUI();
+            } else {
+                // Open the modal to configure sleep session
+                openSleepModal();
+            }
+        }
+
+        // Modal functions
+        function openSleepModal() {
+            sleepModalProfile = 'steady';
+            document.getElementById('optSteady').classList.add('active');
+            document.getElementById('optCustom').classList.remove('active');
+            document.getElementById('steadyConfig').style.display = 'block';
+            document.getElementById('customConfig').style.display = 'none';
+            document.getElementById('wakeTimeStep').style.display = 'none';
+
+            // Update profile summary
+            updateProfileSummary();
+
+            // Set alarm defaults
+            document.getElementById('modalAlarmEnabled').checked = sim.alarm.enabled;
+            document.getElementById('modalAlarmTemp').value = sim.alarm.targetTemp;
+            document.getElementById('modalWakeHour').value = sim.alarm.hour;
+            document.getElementById('modalWakeMin').value = sim.alarm.minute;
+            toggleModalAlarmConfig();
+
+            document.getElementById('sleepModal').style.display = 'flex';
+        }
+
+        function closeSleepModal() {
+            document.getElementById('sleepModal').style.display = 'none';
+        }
+
+        function selectSleepProfile(profile) {
+            sleepModalProfile = profile;
+            document.getElementById('optSteady').classList.toggle('active', profile === 'steady');
+            document.getElementById('optCustom').classList.toggle('active', profile === 'custom');
+            document.getElementById('steadyConfig').style.display = profile === 'steady' ? 'block' : 'none';
+            document.getElementById('customConfig').style.display = profile === 'custom' ? 'block' : 'none';
+            updateWakeTimeVisibility();
+        }
+
+        function updateWakeTimeVisibility() {
+            const showWakeTime = sleepModalProfile === 'custom' && customProfile.mode === 1;
+            document.getElementById('wakeTimeStep').style.display = showWakeTime ? 'block' : 'none';
+        }
+
+        function updateProfileSummary() {
+            const el = document.getElementById('profileSummary');
+            if (customProfile.points.length === 0) {
+                el.innerHTML = '<p>No custom profile configured.</p><p><a href="#" onclick="closeSleepModal();showProfileEditor();">Create one now</a></p>';
+                return;
+            }
+
+            const modeText = customProfile.mode === 0 ? 'Hour-based' : 'Percentage-based';
+            const temps = customProfile.points.map(p => p.temp);
+            const minT = Math.min(...temps).toFixed(1);
+            const maxT = Math.max(...temps).toFixed(1);
+
+            el.innerHTML =
+                '<p><strong>Mode:</strong> ' + modeText + '</p>' +
+                '<p><strong>Points:</strong> ' + customProfile.points.length + ' temperature points</p>' +
+                '<p><strong>Range:</strong> ' + minT + '°C - ' + maxT + '°C</p>';
+        }
+
+        function toggleModalAlarmConfig() {
+            const enabled = document.getElementById('modalAlarmEnabled').checked;
+            document.getElementById('modalAlarmConfig').style.display = enabled ? 'flex' : 'none';
+        }
+
+        function startSleepSession() {
+            // Set target temperature
+            if (sleepModalProfile === 'steady') {
+                sim.targetTemp = parseFloat(document.getElementById('modalTempSlider').value);
+                sessionType = 'steady';
+            } else {
+                sessionType = customProfile.mode === 0 ? 'hour' : 'percent';
+                // Update wake time for percentage mode
+                if (customProfile.mode === 1) {
+                    customProfile.wakeHour = parseInt(document.getElementById('modalWakeHour').value);
+                    customProfile.wakeMinute = parseInt(document.getElementById('modalWakeMin').value);
+                }
+            }
+
+            // Set alarm
+            sim.alarm.enabled = document.getElementById('modalAlarmEnabled').checked;
+            sim.alarm.hour = parseInt(document.getElementById('modalWakeHour').value);
+            sim.alarm.minute = parseInt(document.getElementById('modalWakeMin').value);
+            sim.alarm.targetTemp = parseFloat(document.getElementById('modalAlarmTemp').value);
+
+            // Start the system
+            sim.isOn = true;
+            sim.sessionStart = sim.elapsedMinutes;
+
+            closeSleepModal();
+            updateUI();
+        }
+
+        // Modal slider event
+        document.getElementById('modalTempSlider').addEventListener('input', (e) => {
+            document.getElementById('modalTempValue').textContent = parseFloat(e.target.value).toFixed(1) + '°C';
+        });
+
+        function showProfileEditor() {
+            document.getElementById('profileEditor').classList.add('visible');
+            renderProfilePoints();
+            drawProfilePreview();
+        }
+
+        function setProfileMode(mode) {
+            customProfile.mode = mode;
+            document.getElementById('modeHour').classList.toggle('active', mode === 0);
+            document.getElementById('modePercent').classList.toggle('active', mode === 1);
+            document.getElementById('sleepTimes').style.display = mode === 1 ? 'flex' : 'none';
+            renderProfilePoints();
+            drawProfilePreview();
+        }
+
+        function addProfilePoint() {
+            if (customProfile.points.length >= 8) {
+                alert('Maximum 8 points allowed');
+                return;
+            }
+            const defaultTime = customProfile.mode === 0 ? 22 : 0;
+            customProfile.points.push({ time: defaultTime, temp: 20 });
+            renderProfilePoints();
+            drawProfilePreview();
+        }
+
+        function removeProfilePoint(index) {
+            customProfile.points.splice(index, 1);
+            renderProfilePoints();
+            drawProfilePreview();
+        }
+
+        function updateProfilePoint(index, field, value) {
+            customProfile.points[index][field] = parseFloat(value);
+            drawProfilePreview();
+        }
+
+        function renderProfilePoints() {
+            const container = document.getElementById('profilePoints');
+            container.innerHTML = '';
+
+            customProfile.points.forEach((pt, i) => {
+                const div = document.createElement('div');
+                div.className = 'profile-point';
+
+                const timeLabel = customProfile.mode === 0 ? 'Hour' : '%';
+                const timeMax = customProfile.mode === 0 ? 23 : 100;
+
+                div.innerHTML = `
+                    <span style="color:#a89080;width:30px">#${i+1}</span>
+                    <span style="color:#a89080">${timeLabel}:</span>
+                    <input type="number" min="0" max="${timeMax}" value="${pt.time}" onchange="updateProfilePoint(${i},'time',this.value)">
+                    <span style="color:#a89080">Temp:</span>
+                    <input type="number" min="15" max="30" step="0.5" value="${pt.temp}" onchange="updateProfilePoint(${i},'temp',this.value)">
+                    <span style="color:#a89080">°C</span>
+                    <button class="remove-btn" onclick="removeProfilePoint(${i})">×</button>
+                `;
+                container.appendChild(div);
+            });
+        }
+
+        function drawProfilePreview() {
+            const canvas = document.getElementById('profilePreview');
+            const ctx = canvas.getContext('2d');
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * 2;
+            canvas.height = rect.height * 2;
+            ctx.scale(2, 2);
+
+            const w = rect.width, h = rect.height;
+            const padding = { top: 15, right: 10, bottom: 20, left: 35 };
+            const chartW = w - padding.left - padding.right;
+            const chartH = h - padding.top - padding.bottom;
+
+            ctx.clearRect(0, 0, w, h);
+
+            if (customProfile.points.length < 2) {
+                ctx.fillStyle = '#a89080';
+                ctx.font = '12px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('Add at least 2 points to preview', w/2, h/2);
+                return;
+            }
+
+            // Sort points by time
+            const sorted = [...customProfile.points].sort((a, b) => a.time - b.time);
+
+            // Calculate min/max for Y axis
+            const temps = sorted.map(p => p.temp);
+            let minY = Math.min(...temps) - 1;
+            let maxY = Math.max(...temps) + 1;
+            if (maxY - minY < 4) { minY -= 1; maxY += 1; }
+
+            // X axis range
+            const minX = 0;
+            const maxX = customProfile.mode === 0 ? 24 : 100;
+
+            // Grid
+            ctx.strokeStyle = '#3d2c1f';
+            ctx.lineWidth = 1;
+            for (let i = 0; i <= 4; i++) {
+                const y = padding.top + (chartH * i / 4);
+                ctx.beginPath();
+                ctx.moveTo(padding.left, y);
+                ctx.lineTo(w - padding.right, y);
+                ctx.stroke();
+            }
+
+            // Y labels
+            ctx.fillStyle = '#a89080';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'right';
+            for (let i = 0; i <= 4; i++) {
+                const val = maxY - (maxY - minY) * i / 4;
+                const y = padding.top + (chartH * i / 4);
+                ctx.fillText(val.toFixed(0) + '°', padding.left - 5, y + 3);
+            }
+
+            // X labels
+            ctx.textAlign = 'center';
+            const xLabel = customProfile.mode === 0 ? 'Hour' : '% of night';
+            ctx.fillText(xLabel, w/2, h - 3);
+
+            // Draw curve
+            ctx.strokeStyle = '#f5a623';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            sorted.forEach((pt, i) => {
+                const x = padding.left + ((pt.time - minX) / (maxX - minX)) * chartW;
+                const y = padding.top + ((maxY - pt.temp) / (maxY - minY)) * chartH;
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+
+            // Draw points
+            ctx.fillStyle = '#f5a623';
+            sorted.forEach(pt => {
+                const x = padding.left + ((pt.time - minX) / (maxX - minX)) * chartW;
+                const y = padding.top + ((maxY - pt.temp) / (maxY - minY)) * chartH;
+                ctx.beginPath();
+                ctx.arc(x, y, 4, 0, Math.PI * 2);
+                ctx.fill();
+            });
+        }
+
+        function saveProfile() {
+            customProfile.bedtimeHour = parseInt(document.getElementById('bedtimeHour').value);
+            customProfile.bedtimeMinute = parseInt(document.getElementById('bedtimeMin').value);
+            customProfile.wakeHour = parseInt(document.getElementById('wakeHour').value);
+            customProfile.wakeMinute = parseInt(document.getElementById('wakeMin').value);
+            alert('Custom profile saved! (simulation)');
+        }
+
+        function checkThermalAlarm() {
+            if (!sim.alarm.enabled || !sim.isOn) {
+                sim.alarm.active = false;
+                return null;
+            }
+
+            const currentMinutes = sim.simMinutes % (24 * 60);
+            const alarmMinutes = sim.alarm.hour * 60 + sim.alarm.minute;
+
+            let minutesDiff = alarmMinutes - currentMinutes;
+            if (minutesDiff > 12 * 60) minutesDiff -= 24 * 60;
+            else if (minutesDiff < -12 * 60) minutesDiff += 24 * 60;
+
+            // Ramp period (20 min before)
+            if (minutesDiff > 0 && minutesDiff <= ALARM_RAMP_MINUTES) {
+                sim.alarm.active = true;
+                const progress = 1.0 - (minutesDiff / ALARM_RAMP_MINUTES);
+                return sim.targetTemp + (sim.alarm.targetTemp - sim.targetTemp) * progress;
+            }
+            // Active period (alarm time to 30 min after)
+            else if (minutesDiff <= 0 && minutesDiff > -ALARM_SHUTOFF_MINUTES) {
+                sim.alarm.active = true;
+                return sim.alarm.targetTemp;
+            }
+            // Auto-shutoff (30+ min after)
+            else if (minutesDiff <= -ALARM_SHUTOFF_MINUTES && minutesDiff > -60) {
+                sim.alarm.active = false;
+                if (sim.isOn) {
+                    sim.isOn = false;
+                    sim.sessionStart = 0;
+                }
+                return null;
+            }
+
+            sim.alarm.active = false;
+            return null;
+        }
+
+        function simulateStep() {
+            sim.simMinutes++;
+            sim.elapsedMinutes++;
+
+            // Update room temp from slider
+            sim.roomTemp = parseFloat(document.getElementById('roomTemp').value);
+            document.getElementById('roomTempVal').textContent = sim.roomTemp + '°C';
+
+            // Check thermal alarm
+            const alarmTarget = checkThermalAlarm();
+            const effectiveTarget = alarmTarget !== null ? alarmTarget : sim.targetTemp;
+
+            if (sim.isOn && !sim.pumpFailed) {
+                // Auto-shutoff after 720 sim minutes (12 hours)
+                if (sim.elapsedMinutes - sim.sessionStart >= 720) {
+                    sim.isOn = false;
+                    sim.sessionStart = 0;
+                }
+
+                // PID-like control
+                const error = effectiveTarget - sim.currentTemp;
+                let output = error * KP;
+                output = Math.max(-255, Math.min(255, output));
+
+                if (Math.abs(output) > 10) {
+                    sim.peltierMode = output > 0 ? 1 : 2;
+                    sim.peltierDuty = Math.abs(Math.round(output));
+                    sim.fanOn = true;
+                    sim.pumpOn = true;
+                    sim.pumpRpm = 2400 + Math.floor(Math.random() * 200);
+                } else {
+                    sim.peltierMode = 0;
+                    sim.peltierDuty = 0;
+                    sim.fanOn = false;
+                    sim.pumpOn = false;
+                    sim.pumpRpm = 0;
+                }
+
+                // Temperature physics simulation
+                const peltierEffect = (sim.peltierDuty / 255) * (sim.peltierMode === 1 ? 1 : -1) * 0.5;
+                const roomEffect = (sim.roomTemp - sim.currentTemp) * 0.02;
+                sim.currentTemp += (peltierEffect + roomEffect) * THERMAL_MASS;
+            } else {
+                // System off - drift toward room temp
+                sim.currentTemp += (sim.roomTemp - sim.currentTemp) * 0.01;
+                sim.peltierMode = 0;
+                sim.peltierDuty = 0;
+                sim.fanOn = false;
+                sim.pumpOn = false;
+                sim.pumpRpm = 0;
+            }
+
+            // Add noise
+            sim.currentTemp += (Math.random() - 0.5) * 0.05;
+
+            // Log history
+            sim.history.push({ t: sim.currentTemp, g: effectiveTarget });
+            if (sim.history.length > MAX_HISTORY) sim.history.shift();
+
+            updateUI();
+            drawChart();
+        }
+
+        function updateUI() {
+            document.getElementById('currentTemp').textContent = sim.currentTemp.toFixed(1);
+            document.getElementById('targetTemp').textContent = sim.targetTemp.toFixed(1);
+
+            // System time
+            const h = Math.floor((sim.simMinutes % (24 * 60)) / 60);
+            const m = sim.simMinutes % 60;
+            document.getElementById('systemTime').textContent =
+                String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+
+            // Alarm active indicator
+            document.getElementById('alarmActive').style.display = sim.alarm.active ? 'block' : 'none';
+
+            // Warning banner
+            document.getElementById('pumpWarning').style.display = sim.pumpFailed ? 'block' : 'none';
+
+            // Power button
+            const btn = document.getElementById('powerBtn');
+            btn.textContent = sim.isOn ? 'Stop' : 'Start Sleep';
+            btn.classList.toggle('active', sim.isOn);
+
+            // Session card
+            const sessionCard = document.getElementById('sessionCard');
+            sessionCard.style.display = sim.isOn ? 'block' : 'none';
+
+            if (sim.isOn) {
+                // Profile type
+                const profileEl = document.getElementById('sessionProfile');
+                if (sessionType === 'steady') {
+                    profileEl.textContent = 'Steady ' + sim.targetTemp.toFixed(1) + '°C';
+                } else if (sessionType === 'hour') {
+                    profileEl.textContent = 'Hour-based Profile';
+                } else {
+                    profileEl.textContent = 'Percentage-based Profile';
+                }
+
+                // Current target
+                document.getElementById('sessionTarget').textContent = sim.targetTemp.toFixed(1) + '°C';
+
+                // Wake time (if percentage profile)
+                const wakeRow = document.getElementById('sessionWakeRow');
+                if (sessionType === 'percent') {
+                    wakeRow.style.display = 'flex';
+                    document.getElementById('sessionWake').textContent =
+                        String(customProfile.wakeHour).padStart(2,'0') + ':' +
+                        String(customProfile.wakeMinute).padStart(2,'0');
+                } else {
+                    wakeRow.style.display = 'none';
+                }
+
+                // Thermal alarm
+                const alarmRow = document.getElementById('sessionAlarmRow');
+                if (sim.alarm.enabled) {
+                    alarmRow.style.display = 'flex';
+                    document.getElementById('sessionAlarm').textContent =
+                        String(sim.alarm.hour).padStart(2,'0') + ':' +
+                        String(sim.alarm.minute).padStart(2,'0') + ' → ' +
+                        sim.alarm.targetTemp.toFixed(1) + '°C';
+                } else {
+                    alarmRow.style.display = 'none';
+                }
+
+                // Auto-off countdown
+                const remaining = 720 - (sim.elapsedMinutes - sim.sessionStart);
+                const hrs = Math.floor(remaining / 60);
+                const mins = remaining % 60;
+                document.getElementById('sessionAutoOff').textContent = hrs + 'h ' + mins + 'm';
+            }
+
+            // Peltier
+            const peltierEl = document.getElementById('peltierStatus');
+            if (sim.peltierMode === 0) {
+                peltierEl.textContent = 'Off';
+                peltierEl.className = 'status-value off';
+            } else {
+                peltierEl.textContent = (sim.peltierMode === 1 ? 'Heating' : 'Cooling') + ' ' + Math.round(sim.peltierDuty / 2.55) + '%';
+                peltierEl.className = 'status-value on';
+            }
+
+            // Fan
+            document.getElementById('fanStatus').textContent = sim.fanOn ? 'On' : 'Off';
+            document.getElementById('fanStatus').className = 'status-value ' + (sim.fanOn ? 'on' : 'off');
+
+            // Pump
+            const pumpEl = document.getElementById('pumpStatus');
+            if (sim.pumpFailed) {
+                pumpEl.textContent = 'FAILED';
+                pumpEl.className = 'status-value warning';
+            } else {
+                pumpEl.textContent = sim.pumpOn ? (sim.pumpRpm + ' RPM') : 'Off';
+                pumpEl.className = 'status-value ' + (sim.pumpOn ? 'on' : 'off');
+            }
+
+            // Sim elapsed time
+            const hrs = Math.floor(sim.elapsedMinutes / 60);
+            const mins = sim.elapsedMinutes % 60;
+            document.getElementById('simTime').textContent = `${hrs}:${mins.toString().padStart(2, '0')}`;
+        }
+
+        function drawChart() {
+            const canvas = document.getElementById('tempChart');
+            const ctx = canvas.getContext('2d');
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * 2;
+            canvas.height = rect.height * 2;
+            ctx.scale(2, 2);
+
+            const w = rect.width, h = rect.height;
+            const padding = { top: 20, right: 10, bottom: 25, left: 40 };
+            const chartW = w - padding.left - padding.right;
+            const chartH = h - padding.top - padding.bottom;
+
+            ctx.clearRect(0, 0, w, h);
+
+            if (sim.history.length < 2) {
+                ctx.fillStyle = '#a89080';
+                ctx.font = '14px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('Starting simulation...', w/2, h/2);
+                return;
+            }
+
+            const temps = sim.history.map(h => h.t);
+            const targets = sim.history.map(h => h.g);
+            const allVals = [...temps, ...targets];
+            let minY = Math.min(...allVals) - 1;
+            let maxY = Math.max(...allVals) + 1;
+            if (maxY - minY < 5) { minY -= 2; maxY += 2; }
+
+            // Grid
+            ctx.strokeStyle = '#3d2c1f';
+            ctx.lineWidth = 1;
+            for (let i = 0; i <= 4; i++) {
+                const y = padding.top + (chartH * i / 4);
+                ctx.beginPath();
+                ctx.moveTo(padding.left, y);
+                ctx.lineTo(w - padding.right, y);
+                ctx.stroke();
+            }
+
+            // Y labels
+            ctx.fillStyle = '#a89080';
+            ctx.font = '11px sans-serif';
+            ctx.textAlign = 'right';
+            for (let i = 0; i <= 4; i++) {
+                const val = maxY - (maxY - minY) * i / 4;
+                const y = padding.top + (chartH * i / 4);
+                ctx.fillText(val.toFixed(1), padding.left - 5, y + 4);
+            }
+
+            ctx.textAlign = 'center';
+            ctx.fillText('Last 2 hours (simulated)', w/2, h - 5);
+
+            function drawLine(data, color) {
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                data.forEach((val, i) => {
+                    const x = padding.left + (i / (data.length - 1)) * chartW;
+                    const y = padding.top + ((maxY - val) / (maxY - minY)) * chartH;
+                    if (i === 0) ctx.moveTo(x, y);
+                    else ctx.lineTo(x, y);
+                });
+                ctx.stroke();
+            }
+
+            drawLine(targets, '#8bc34a');
+            drawLine(temps, '#f5a623');
+        }
+
+        // Start simulation - 1 tick per second (= 1 simulated minute)
+        setInterval(simulateStep, 1000);
+        updateUI();
+        window.addEventListener('resize', drawChart);
+    </script>
+</body>
+</html>
