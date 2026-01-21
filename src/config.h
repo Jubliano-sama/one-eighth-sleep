@@ -14,8 +14,8 @@
 #define PIN_PELTIER_L_EN    5   // Left enable
 
 // Actuators (N-channel MOSFETs - on/off control)
-#define PIN_FAN             6   // Fan on/off
-#define PIN_PUMP            7   // Pump on/off
+// Fan and Pump are now tied together on a single control pin
+#define PIN_COOLING_SYSTEM  7   // Controls both Fan and Pump
 
 // Sensors
 #define PIN_ONEWIRE         10  // DS18B20 data pin

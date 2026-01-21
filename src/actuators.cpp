@@ -44,11 +44,9 @@ void actuators_init(void) {
     ledcWrite(PWM_CH_PELTIER_HEAT, 0);
     ledcWrite(PWM_CH_PELTIER_COOL, 0);
 
-    // Configure fan and pump as simple GPIO outputs
-    pinMode(PIN_FAN, OUTPUT);
-    pinMode(PIN_PUMP, OUTPUT);
-    digitalWrite(PIN_FAN, LOW);
-    digitalWrite(PIN_PUMP, LOW);
+    // Configure cooling system (Fan + Pump tied together)
+    pinMode(PIN_COOLING_SYSTEM, OUTPUT);
+    digitalWrite(PIN_COOLING_SYSTEM, LOW);
 
     // Configure tachometer input with internal pullup (open collector)
     pinMode(PIN_PUMP_TACH, INPUT_PULLUP);
@@ -77,8 +75,7 @@ void actuators_enable(bool enable) {
         digitalWrite(PIN_PELTIER_L_EN, LOW);
         ledcWrite(PWM_CH_PELTIER_HEAT, 0);
         ledcWrite(PWM_CH_PELTIER_COOL, 0);
-        digitalWrite(PIN_FAN, LOW);
-        digitalWrite(PIN_PUMP, LOW);
+        digitalWrite(PIN_COOLING_SYSTEM, LOW);
         state.peltierMode = PELTIER_OFF;
         state.peltierDuty = 0;
         state.fanOn = false;
@@ -129,17 +126,14 @@ uint8_t peltier_get_duty(void) {
     return state.peltierDuty;
 }
 
+// Fan and Pump are now synchronized
 void fan_set(bool on) {
-    if (!state.enabled && on) {
-        return;
-    }
-
-    state.fanOn = on;
-    digitalWrite(PIN_FAN, on ? HIGH : LOW);
+    // Forward to pump_set for unified control
+    pump_set(on);
 }
 
 bool fan_is_on(void) {
-    return state.fanOn;
+    return state.fanOn; // Will be same as pumpOn
 }
 
 void pump_set(bool on) {
@@ -148,13 +142,14 @@ void pump_set(bool on) {
     }
 
     if (on && !state.pumpOn) {
-        // Starting pump - record start time for grace period
+        // Starting cooling system - record start time for grace period
         pumpStartTime = millis();
         pumpFailStartTime = 0;  // Reset failure timer
     }
 
     state.pumpOn = on;
-    digitalWrite(PIN_PUMP, on ? HIGH : LOW);
+    state.fanOn = on; // Sync fan state
+    digitalWrite(PIN_COOLING_SYSTEM, on ? HIGH : LOW);
 }
 
 bool pump_is_on(void) {
@@ -235,8 +230,7 @@ void actuators_emergency_stop(void) {
     digitalWrite(PIN_PELTIER_L_EN, LOW);
     ledcWrite(PWM_CH_PELTIER_HEAT, 0);
     ledcWrite(PWM_CH_PELTIER_COOL, 0);
-    digitalWrite(PIN_FAN, LOW);
-    digitalWrite(PIN_PUMP, LOW);
+    digitalWrite(PIN_COOLING_SYSTEM, LOW);
 
     state.enabled = false;
     state.peltierMode = PELTIER_OFF;
