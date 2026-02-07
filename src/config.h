@@ -27,12 +27,15 @@
 // Alarm output (optional buzzer/vibration - HIGH at wake time)
 #define PIN_ALARM_OUT       21  // GPIO21 for alarm buzzer/vibration
 
-// I2C for OLED Display
-#define PIN_I2C_SDA         0   // I2C data
-#define PIN_I2C_SCL         1   // I2C clock
-#define OLED_ADDRESS        0x3C
-#define OLED_WIDTH          128
-#define OLED_HEIGHT         64
+// 1.8" TFT Display (ST7735 SPI)
+#define PIN_TFT_SCLK        0   // SPI Clock
+#define PIN_TFT_MOSI        1   // SPI Data (MOSI)
+#define PIN_TFT_CS          -1  // Chip Select (Hardware tied to GND/selected)
+#define PIN_TFT_DC          20  // Data/Command
+#define PIN_TFT_RST         -1  // Reset (tied to ESP EN pin)
+#define TFT_WIDTH           160 // Landscape
+#define TFT_HEIGHT          128 // Landscape
+#define TFT_ROTATION        1   // 1 = Landscape (Standard for 160x128)
 
 // --- PWM Configuration (Peltier only) ---
 #define PWM_FREQUENCY       25000   // 25kHz PWM frequency
