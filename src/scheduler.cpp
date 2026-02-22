@@ -1,5 +1,7 @@
 #include "scheduler.h"
 #include "storage.h"
+#include "pid.h"
+#include "sys_log.h"
 #include <time.h>
 #include <WiFi.h>
 
@@ -14,7 +16,7 @@ static char currentTimezone[64] = "UTC0";
 void scheduler_init(void) {
     // Load schedule from storage
     entryCount = storage_get_schedule(entries, MAX_SCHEDULE_SLOTS);
-    Serial.printf("[Scheduler] Loaded %d entries\n", entryCount);
+    sys_log(LOG_INFO, "Scheduler: loaded %d entries", entryCount);
 
     // Load and apply timezone from storage
     storage_get_timezone(currentTimezone, sizeof(currentTimezone));
@@ -24,7 +26,7 @@ void scheduler_init(void) {
     setenv("TZ", currentTimezone, 1);
     tzset();
 
-    Serial.printf("[Scheduler] Initialized with timezone: %s\n", currentTimezone);
+    sys_log(LOG_INFO, "Scheduler: timezone %s", currentTimezone);
 }
 
 void scheduler_loop(void) {
@@ -34,6 +36,32 @@ void scheduler_loop(void) {
         return;
     }
     timeValid = true;
+
+    // Process schedule entries - find the most recent matching entry
+    if (entryCount == 0) return;
+
+    int currentDay = timeInfo.tm_wday;  // 0=Sunday
+    int currentMinutes = timeInfo.tm_hour * 60 + timeInfo.tm_min;
+    uint8_t dayBit = (1 << currentDay);
+
+    // Find the most recent entry that should have fired today
+    int bestIdx = -1;
+    int bestMinutes = -1;
+
+    for (size_t i = 0; i < entryCount; i++) {
+        if (!entries[i].enabled) continue;
+        if (!(entries[i].dayMask & dayBit)) continue;
+
+        int entryMinutes = entries[i].hour * 60 + entries[i].minute;
+        if (entryMinutes <= currentMinutes && entryMinutes > bestMinutes) {
+            bestMinutes = entryMinutes;
+            bestIdx = i;
+        }
+    }
+
+    if (bestIdx >= 0) {
+        pid_set_setpoint(entries[bestIdx].targetTemp);
+    }
 }
 
 bool scheduler_add_entry(const ScheduleEntry* entry) {
@@ -76,18 +104,16 @@ void scheduler_get_time(int* hour, int* minute, int* second) {
 }
 
 bool scheduler_sync_ntp(void) {
-    Serial.println("[Scheduler] Syncing time with NTP...");
+    sys_log(LOG_INFO, "NTP sync starting...");
 
     // Try to get time from NTP
     if (getLocalTime(&timeInfo, 10000)) {
         timeValid = true;
-        Serial.printf("[Scheduler] NTP sync successful: %04d-%02d-%02d %02d:%02d:%02d\n",
-                      timeInfo.tm_year + 1900, timeInfo.tm_mon + 1, timeInfo.tm_mday,
-                      timeInfo.tm_hour, timeInfo.tm_min, timeInfo.tm_sec);
+        sys_log(LOG_INFO, "NTP sync OK: %04d-%02d-%02d %02d:%02d:%02d", timeInfo.tm_year + 1900, timeInfo.tm_mon + 1, timeInfo.tm_mday, timeInfo.tm_hour, timeInfo.tm_min, timeInfo.tm_sec);
         return true;
     }
 
-    Serial.println("[Scheduler] NTP sync failed");
+    sys_log(LOG_WARN, "NTP sync failed");
     return false;
 }
 
@@ -102,7 +128,7 @@ void scheduler_set_timezone(const char* tz) {
     // Save to storage
     storage_set_timezone(currentTimezone);
 
-    Serial.printf("[Scheduler] Timezone set to: %s\n", currentTimezone);
+    sys_log(LOG_INFO, "Timezone set: %s", currentTimezone);
 }
 
 void scheduler_get_timezone(char* tz, size_t maxLen) {

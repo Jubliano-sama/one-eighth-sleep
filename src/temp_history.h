@@ -22,13 +22,4 @@ void temp_history_add(float temperature, float target, uint8_t duty, uint8_t mod
 size_t temp_history_get_count(void);
 bool temp_history_get_entry(size_t index, TempHistoryEntry* entry);
 
-// Get all entries for web API (returns actual count)
-size_t temp_history_get_all(TempHistoryEntry* entries, size_t maxCount);
-
-// Get min/max temperature in history
-void temp_history_get_range(float* minTemp, float* maxTemp);
-
-// Clear history
-void temp_history_clear(void);
-
 #endif // TEMP_HISTORY_H

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-DIY Eight Sleep clone - an ESP32-C3 based mattress temperature regulation system. Uses a Peltier element with H-bridge for heating/cooling, water pump for circulation, and fan for heat dissipation.
+DIY Eight Sleep clone - an ESP32 WROOM-32 based mattress temperature regulation system. Uses a Peltier element with H-bridge for heating/cooling, water pump for circulation, and fan for heat dissipation.
 
 ## Build Commands
 
@@ -73,19 +73,24 @@ When ON, the system auto-heats or cools to reach the target temperature.
 - `GET /api/history` - Temperature history for charting
 - `GET/POST /api/profile` - Custom temperature profile
 
-## Pin Mapping (ESP32-C3)
+## Pin Mapping (ESP32 WROOM-32)
 
 | Function | GPIO |
 |----------|------|
-| Peltier RPWM (Heat) | 2 |
-| Peltier LPWM (Cool) | 3 |
-| H-bridge Enable | 4, 5 |
-| Fan | 6 |
-| Pump | 7 |
-| Pump Tachometer | 9 |
-| DS18B20 | 10 |
-| Status LED | 8 |
-| I2C SDA/SCL | 0, 1 |
+| Peltier RPWM (Heat) | 15 |
+| Peltier LPWM (Cool) | 2 |
+| H-bridge R_EN | 0 |
+| H-bridge L_EN | 4 |
+| Fan + Pump | 32 |
+| Pump Tachometer | 34 |
+| DS18B20 | 26 |
+| TFT SCLK (VSPI) | 18 |
+| TFT MOSI (VSPI) | 23 |
+| TFT DC | 21 |
+| TFT CS | 17 |
+| TFT RST | 16 |
+| Alarm Out | 22 |
+| Status LED | 19 |
 
 ## Dependencies
 

@@ -9,6 +9,7 @@
 #include "wifi_manager.h"
 #include "storage.h"
 #include "temp_history.h"
+#include "sys_log.h"
 
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
@@ -23,8 +24,8 @@ typedef enum {
 } OperatingMode;
 
 static OperatingMode currentMode = MODE_OFF;
-static unsigned long sessionStartTime = 0;  // For auto-shutoff after 12 hours
 static unsigned long lastActivityTime = 0;  // Heartbeat: updated on target change or session start
+static unsigned long autoShutoffMs = AUTO_SHUTOFF_MS;  // Configurable auto-shutoff duration
 
 // Forward declarations
 static void setupRoutes(void);
@@ -103,6 +104,9 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .time-input input { width: 60px; text-align: center; }
         .chart-container { position: relative; height: 200px; margin-top: 10px; }
         #tempChart { width: 100%; height: 100%; }
+        .chart-controls { display: flex; gap: 6px; justify-content: flex-end; margin-bottom: 6px; }
+        .chart-range-btn { background: #3d2c1f; color: #a89080; border: 1px solid #5a3e2e; padding: 3px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+        .chart-range-btn.active { background: #f5a623; color: #1a0f0a; border-color: #f5a623; }
         .chart-legend { display: flex; gap: 20px; justify-content: center; margin-top: 10px; font-size: 12px; }
         .legend-item { display: flex; align-items: center; gap: 5px; }
         .legend-dot { width: 10px; height: 10px; border-radius: 50%; }
@@ -154,6 +158,16 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .btn-secondary { background: #3d2c1f; color: #a89080; }
         .session-card { border: 2px solid #f5a623; }
         .edit-profile-link { color: #f5a623; font-size: 12px; text-decoration: underline; cursor: pointer; margin-top: 10px; display: inline-block; }
+        .log-controls { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+        .log-controls button { padding: 6px 12px; border: 1px solid #3d2c1f; border-radius: 6px; background: transparent; color: #a89080; cursor: pointer; font-size: 12px; }
+        .log-controls button.active { border-color: #f5a623; color: #f5a623; }
+        .log-area { background: #1a1512; border-radius: 8px; padding: 10px; max-height: 300px; overflow-y: auto; font-family: monospace; font-size: 11px; line-height: 1.6; }
+        .log-entry { white-space: pre-wrap; word-break: break-all; }
+        .log-entry.log-info { color: #a89080; }
+        .log-entry.log-warn { color: #ffaa00; }
+        .log-entry.log-error { color: #ff4444; }
+        .log-time { color: #5a4a3a; margin-right: 6px; }
+        .log-level { font-weight: 600; margin-right: 6px; }
     </style>
 </head>
 <body>
@@ -200,6 +214,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <span class="status-label">Auto-off</span>
                 <span class="status-value" id="sessionAutoOff">--</span>
             </div>
+            <button class="btn" id="startProfileBtn" style="display:none;width:100%;margin-top:12px" onclick="endPreWarm()">I'm in Bed — Start Profile</button>
+            <button class="btn" id="inBedToggle" style="display:none;width:100%;margin-top:12px" onclick="toggleInBed()">I'm in Bed</button>
             <a class="edit-profile-link" onclick="openProfileEditorModal()">Edit custom profile...</a>
         </div>
 
@@ -211,7 +227,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     <button class="modal-close" onclick="closeProfileEditorModal()">&times;</button>
                 </div>
                 <div class="modal-body">
-                    <p class="profile-desc">Create up to 12 temperature points. Use hour-based for fixed times, or percentage-based to adapt to your sleep schedule.</p>
+                    <p class="profile-desc">Create up to 12 temperature points. Use elapsed time for hours after sleep start (e.g. 1h30m → 18°C), or percentage to adapt to your actual sleep duration.</p>
 
                     <div class="input-group" style="margin:15px 0">
                         <label>Select Profile</label>
@@ -230,8 +246,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     </div>
 
                     <div class="mode-toggle">
-                        <button id="modeHour" class="active" onclick="setProfileMode(0)">Hour-based</button>
-                        <button id="modePercent" onclick="setProfileMode(1)">Percentage</button>
+                        <button id="modeElapsed" class="active" onclick="setProfileMode(0)">Elapsed time</button>
+                        <button id="modePercent" onclick="setProfileMode(1)">% of night</button>
                     </div>
 
                     <div class="sleep-times" id="sleepTimes" style="display:none">
@@ -287,6 +303,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         <div class="card">
             <h2>Temperature History</h2>
+            <div class="chart-controls">
+                <button class="chart-range-btn" onclick="setHistoryRange(60, this)">1h</button>
+                <button class="chart-range-btn" onclick="setHistoryRange(120, this)">2h</button>
+                <button class="chart-range-btn active" onclick="setHistoryRange(360, this)">6h</button>
+                <button class="chart-range-btn" onclick="setHistoryRange(720, this)">12h</button>
+            </div>
             <div class="chart-container">
                 <canvas id="tempChart"></canvas>
             </div>
@@ -294,6 +316,20 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <div class="legend-item"><div class="legend-dot" style="background:#f5a623"></div>Actual</div>
                 <div class="legend-item"><div class="legend-dot" style="background:#8bc34a"></div>Target</div>
             </div>
+        </div>
+
+        <div class="card">
+            <h2>System Log</h2>
+            <div class="log-controls">
+                <button class="active" onclick="setLogFilter(-1, this)">All</button>
+                <button onclick="setLogFilter(2, this)">Error</button>
+                <button onclick="setLogFilter(1, this)">Warn</button>
+                <button onclick="setLogFilter(0, this)">Info</button>
+                <span style="flex:1"></span>
+                <button onclick="clearLogDisplay()">Clear</button>
+                <label style="font-size:12px;color:#a89080;cursor:pointer"><input type="checkbox" id="logAutoScroll" checked style="accent-color:#f5a623"> Auto-scroll</label>
+            </div>
+            <div class="log-area" id="logArea"></div>
         </div>
 
         <div class="card">
@@ -343,12 +379,34 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 </div>
                 <div class="modal-body">
                     <div class="modal-step">
-                        <h3>PID Controller</h3>
+                        <h3>Control Tuning</h3>
                         <div class="input-row">
                             <div class="input-group"><label>Kp</label><input type="number" id="pidKp" step="1" value="50"></div>
                             <div class="input-group"><label>Ki</label><input type="number" id="pidKi" step="0.1" value="0.5"></div>
                             <div class="input-group"><label>Kd</label><input type="number" id="pidKd" step="1" value="10"></div>
                         </div>
+                        <div class="input-group" style="margin-top:10px">
+                            <label>Switchover (°C)</label>
+                            <input type="number" id="settingSwitchover" min="0.5" max="10" step="0.5" value="2.5">
+                        </div>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Full power until within this range of target, then PID takes over.</p>
+                        <div class="input-row" style="margin-top:10px">
+                            <div class="input-group"><label>Ambient (°C)</label><input type="number" id="settingAmbient" min="0" max="40" step="0.5" value="20"></div>
+                            <div class="input-group"><label>Body Heat (°C)</label><input type="number" id="settingBodyHeat" min="0" max="30" step="0.5" value="14"></div>
+                        </div>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Ambient = room temp. Body heat = offset added when in bed (effective ambient = ambient + body heat).</p>
+                        <div class="input-row" style="margin-top:10px">
+                            <div class="input-group"><label>FF Heat (%/°C)</label><input type="number" id="settingFFHeat" min="0" max="20" step="0.1" value="0"></div>
+                            <div class="input-group"><label>FF Cool (%/°C)</label><input type="number" id="settingFFCool" min="0" max="20" step="0.1" value="0"></div>
+                        </div>
+                        <button class="btn btn-secondary" style="width:100%;margin-top:8px;font-size:12px;padding:6px" onclick="calibrateFF()">Calibrate from history</button>
+                        <div id="ffCalibResult" style="display:none;margin-top:6px;padding:8px;background:#2a1a0e;border:1px solid #5a3e2e;border-radius:4px;font-size:12px;color:#d4c4b0"></div>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Feedforward: predicted power per degree above (heat) / below (cool) effective ambient.</p>
+                        <div class="input-group" style="margin-top:10px">
+                            <label>Integral Clamp (%)</label>
+                            <input type="number" id="settingIntegralClamp" min="5" max="100" step="5" value="30">
+                        </div>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Max integral contribution as % of output range. Limits windup.</p>
                     </div>
                     <div class="modal-step">
                         <h3>Thermal Alarm</h3>
@@ -373,12 +431,35 @@ static const char index_html[] PROGMEM = R"rawliteral(
                         <h3>Session</h3>
                         <div class="input-group"><label>Auto-shutoff (hours)</label><input type="number" id="settingAutoShutoffHrs" min="1" max="24" value="12"></div>
                     </div>
-                    <div class="modal-step" style="border-bottom:none">
+                    <div class="modal-step">
+                        <h3>Cooling System</h3>
+                        <div class="input-group"><label>Pump/fan runoff (sec)</label><input type="number" id="settingPumpRunoffSec" min="5" max="300" value="30"></div>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">How long the pump and fan keep running after the Peltier stops.</p>
+                    </div>
+                    <div class="modal-step">
                         <h3>Temperature Limits</h3>
                         <div class="input-row">
-                            <div class="input-group"><label>Min (°C)</label><input type="number" id="settingTempMin" min="5" max="20" step="0.5" value="10"></div>
+                            <div class="input-group"><label>Min (°C)</label><input type="number" id="settingTempMin" min="5" max="20" step="0.5" value="5"></div>
                             <div class="input-group"><label>Max (°C)</label><input type="number" id="settingTempMax" min="25" max="45" step="0.5" value="40"></div>
                         </div>
+                    </div>
+                    <div class="modal-step">
+                        <h3>Temperature Sensors</h3>
+                        <div id="sensorList" style="font-size:13px;color:#d4c4b0">Loading...</div>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Assign which sensor controls water temperature and which reads room ambient. Ambient sensor auto-updates the feedforward reference.</p>
+                    </div>
+                    <div class="modal-step" style="border-bottom:none">
+                        <h3>Safety</h3>
+                        <label class="checkbox-row">
+                            <input type="checkbox" id="settingPumpSafetyBypass">
+                            <span>Disable pump safety check</span>
+                        </label>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Allows Peltier to run without pump RPM verification. Use only for testing or if tachometer is not connected.</p>
+                        <label class="checkbox-row" style="margin-top:12px">
+                            <input type="checkbox" id="settingPeltierSwap">
+                            <span>Swap heat/cool direction</span>
+                        </label>
+                        <p style="color:#a89080; font-size:12px; margin-top:5px">Reverses RPWM/LPWM outputs. Use if Peltier heats when it should cool or vice versa.</p>
                     </div>
                 </div>
                 <div class="modal-footer">
@@ -419,6 +500,13 @@ static const char index_html[] PROGMEM = R"rawliteral(
                         <div class="profile-summary" id="profileSummary">Loading profile...</div>
                     </div>
                 </div>
+                <div class="modal-step" id="preWarmStep" style="display:none">
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="modalPreWarm" checked>
+                        <span>Pre-warm bed</span>
+                    </label>
+                    <p class="step-desc">Heats/cools to the first profile temperature before starting the sleep timer.</p>
+                </div>
                 <div class="modal-step">
                     <h3>2. Set Wake Time</h3>
                     <p class="step-desc" id="wakeTimeDesc">When do you plan to wake up?</p>
@@ -453,6 +541,45 @@ static const char index_html[] PROGMEM = R"rawliteral(
         const API = '';
         let isOn = false;
 
+        // Abort controller: cancel all pending fetches on page unload/visibility change
+        let abortCtrl = new AbortController();
+        let pollIntervals = [];
+
+        // Cancel requests and stop polling when page is hidden or unloading
+        function cancelAllRequests() {
+            abortCtrl.abort();
+            abortCtrl = new AbortController();
+            pollIntervals.forEach(id => clearInterval(id));
+            pollIntervals = [];
+        }
+
+        window.addEventListener('beforeunload', cancelAllRequests);
+        window.addEventListener('pagehide', cancelAllRequests);
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                cancelAllRequests();
+            } else {
+                // Restart polling when page becomes visible again (with stagger)
+                setTimeout(() => { fetchStatus(); pollIntervals.push(setInterval(fetchStatus, 2000)); }, 0);
+                setTimeout(() => { fetchHistory(); pollIntervals.push(setInterval(fetchHistory, 60000)); }, 500);
+                setTimeout(() => { fetchLogs(); pollIntervals.push(setInterval(fetchLogs, 3000)); }, 1000);
+            }
+        });
+
+        function apiFetch(url, opts) {
+            return fetch(url, { ...opts, signal: abortCtrl.signal });
+        }
+
+        // In-flight guards: prevent concurrent requests to the same polling endpoint.
+        // If the ESP is slow, the next setInterval tick fires while the previous
+        // request is still pending, piling up connections and exhausting sockets.
+        let _busy = {};
+        function guardedFetch(key, fn) {
+            if (_busy[key]) return Promise.resolve();
+            _busy[key] = true;
+            return fn().finally(() => { _busy[key] = false; });
+        }
+
         // Modal state
         let sleepModalProfile = 'steady';
         let customProfileData = null;
@@ -468,9 +595,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
         };
         let allProfiles = [];  // Cache of all profile names
 
-        async function fetchStatus() {
+        function fetchStatus() { return guardedFetch('status', _fetchStatus); }
+        async function _fetchStatus() {
             try {
-                const res = await fetch(API + '/api/status');
+                const res = await apiFetch(API + '/api/status');
                 const data = await res.json();
 
                 document.getElementById('currentTemp').textContent = data.temperature.toFixed(1);
@@ -493,10 +621,22 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 if (isOn) {
                     // Profile type
                     const profileEl = document.getElementById('sessionProfile');
-                    if (data.profile && data.profile.active) {
-                        profileEl.textContent = data.profile.mode === 0 ? 'Hour-based Profile' : 'Percentage-based Profile';
+                    const startBtn = document.getElementById('startProfileBtn');
+                    const inBedBtn = document.getElementById('inBedToggle');
+                    if (data.profile && data.profile.preWarming) {
+                        profileEl.textContent = 'Pre-warming bed...';
+                        startBtn.style.display = 'block';
+                        inBedBtn.style.display = 'none';
+                    } else if (data.profile && data.profile.active) {
+                        profileEl.textContent = data.profile.name || (data.profile.mode === 0 ? 'Elapsed Profile' : 'Percentage Profile');
+                        startBtn.style.display = 'none';
+                        inBedBtn.style.display = 'none';
                     } else {
                         profileEl.textContent = 'Steady ' + data.target.toFixed(1) + '°C';
+                        startBtn.style.display = 'none';
+                        inBedBtn.style.display = 'block';
+                        inBedBtn.textContent = data.occupied ? 'In Bed ✓' : 'I\'m in Bed';
+                        inBedBtn.classList.toggle('active', data.occupied);
                     }
 
                     // Current target
@@ -544,6 +684,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     peltierEl.textContent = (data.peltier.mode === 1 ? 'Heating' : 'Cooling') + ' ' + Math.round(data.peltier.duty / 2.55) + '%';
                     peltierEl.className = 'status-value on';
                 }
+                // Store terms for click breakdown
+                peltierEl._terms = data.peltier;
 
                 // Fan/Pump status
                 document.getElementById('fanStatus').textContent = data.fan ? 'On' : 'Off';
@@ -583,7 +725,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
         function togglePower() {
             if (isOn) {
                 // Stop - immediate action
-                fetch(API + '/api/mode', {
+                apiFetch(API + '/api/mode', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ mode: 0 })
@@ -606,10 +748,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
             updateWakeTimeDesc();
 
             // Load all profiles for modal selector
-            fetch(API + '/api/profiles')
+            apiFetch(API + '/api/profiles')
                 .then(r => r.json())
                 .then(data => {
-                    const profiles = data.filter(p => p.index !== undefined);
+                    const profiles = (data.profiles || []).filter(p => p.index !== undefined);
                     const select = document.getElementById('modalProfileSelect');
                     select.innerHTML = '';
                     profiles.forEach(p => {
@@ -629,7 +771,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     }
                     modalSelectedProfileIndex = parseInt(select.value);
                     // Load the selected profile data
-                    return fetch(API + '/api/profile?index=' + modalSelectedProfileIndex);
+                    return apiFetch(API + '/api/profile?index=' + modalSelectedProfileIndex);
                 })
                 .then(r => r.json())
                 .then(data => {
@@ -639,7 +781,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 });
 
             // Load current alarm settings
-            fetch(API + '/api/status')
+            apiFetch(API + '/api/status')
                 .then(r => r.json())
                 .then(data => {
                     document.getElementById('modalAlarmEnabled').checked = data.alarm ? data.alarm.enabled : false;
@@ -656,12 +798,56 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('sleepModal').style.display = 'none';
         }
 
+        async function endPreWarm() {
+            await apiFetch(API + '/api/profile/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+            });
+            fetchStatus();
+        }
+
+        async function toggleInBed() {
+            await apiFetch(API + '/api/occupied', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+            });
+            fetchStatus();
+        }
+
+        // Peltier click: show PID term breakdown
+        (function() {
+            const el = document.getElementById('peltierStatus');
+            let expanded = false;
+            el.style.cursor = 'pointer';
+            el.addEventListener('click', function() {
+                const t = el._terms;
+                if (!t) return;
+                expanded = !expanded;
+                if (!expanded || t.mode === 0) {
+                    // Collapse back to normal display
+                    expanded = false;
+                    if (t.mode === 0) { el.textContent = 'Off'; }
+                    else { el.textContent = (t.mode === 1 ? 'Heating' : 'Cooling') + ' ' + Math.round(t.duty / 2.55) + '%'; }
+                    return;
+                }
+                if (t.bb) {
+                    el.textContent = 'Bang-bang ' + Math.round(t.duty / 2.55) + '%';
+                    return;
+                }
+                const fmt = v => (v >= 0 ? '+' : '') + (v / 2.55).toFixed(1) + '%';
+                el.textContent = 'FF' + fmt(t.ff) + ' P' + fmt(t.p) + ' I' + fmt(t.i) + ' D' + fmt(t.d);
+            });
+        })();
+
         function selectSleepProfile(profile) {
             sleepModalProfile = profile;
             document.getElementById('optSteady').classList.toggle('active', profile === 'steady');
             document.getElementById('optCustom').classList.toggle('active', profile === 'custom');
             document.getElementById('steadyConfig').style.display = profile === 'steady' ? 'block' : 'none';
             document.getElementById('customConfig').style.display = profile === 'custom' ? 'block' : 'none';
+            document.getElementById('preWarmStep').style.display = profile === 'custom' ? 'block' : 'none';
             updateWakeTimeDesc();
         }
 
@@ -687,7 +873,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
             // If selection changed, fetch new profile data
             if (selectedIndex !== modalSelectedProfileIndex) {
                 modalSelectedProfileIndex = selectedIndex;
-                fetch(API + '/api/profile?index=' + selectedIndex)
+                apiFetch(API + '/api/profile?index=' + selectedIndex)
                     .then(r => r.json())
                     .then(data => {
                         customProfileData = data;
@@ -706,7 +892,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 return;
             }
 
-            const modeText = customProfileData.mode === 0 ? 'Hour-based' : 'Percentage-based';
+            const modeText = customProfileData.mode === 0 ? 'Time of day' : 'Percentage-based';
             const pointCount = customProfileData.points.length;
             const temps = customProfileData.points.map(p => p.temp);
             const minT = Math.min(...temps).toFixed(1);
@@ -727,14 +913,14 @@ static const char index_html[] PROGMEM = R"rawliteral(
             // 1. Set profile/temperature
             if (sleepModalProfile === 'steady') {
                 const temp = parseFloat(document.getElementById('modalTempSlider').value);
-                await fetch(API + '/api/target', {
+                await apiFetch(API + '/api/target', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ target: temp })
                 });
                 // Disable custom profile
                 if (customProfileData && customProfileData.index !== undefined) {
-                    await fetch(API + '/api/profile', {
+                    await apiFetch(API + '/api/profile', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ ...customProfileData, enabled: false })
@@ -753,7 +939,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     profileUpdate.wakeHour = parseInt(document.getElementById('modalWakeHour').value);
                     profileUpdate.wakeMinute = parseInt(document.getElementById('modalWakeMin').value);
                 }
-                await fetch(API + '/api/profile', {
+                await apiFetch(API + '/api/profile', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(profileUpdate)
@@ -766,7 +952,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
             const alarmMin = parseInt(document.getElementById('modalWakeMin').value);
             const alarmTemp = parseFloat(document.getElementById('modalAlarmTemp').value);
 
-            await fetch(API + '/api/alarm', {
+            await apiFetch(API + '/api/alarm', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -778,10 +964,11 @@ static const char index_html[] PROGMEM = R"rawliteral(
             });
 
             // 3. Start the system
-            await fetch(API + '/api/mode', {
+            const preWarm = sleepModalProfile === 'custom' && document.getElementById('modalPreWarm').checked;
+            await apiFetch(API + '/api/mode', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mode: 1 })
+                body: JSON.stringify({ mode: 1, preWarm: preWarm })
             });
 
             closeSleepModal();
@@ -811,11 +998,20 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         function setProfileMode(mode) {
             customProfile.mode = mode;
-            document.getElementById('modeHour').classList.toggle('active', mode === 0);
+            document.getElementById('modeElapsed').classList.toggle('active', mode === 0);
             document.getElementById('modePercent').classList.toggle('active', mode === 1);
             document.getElementById('sleepTimes').style.display = mode === 1 ? 'flex' : 'none';
             renderProfilePoints();
             drawProfilePreview();
+        }
+
+        function minToTimeStr(m) {
+            return String(Math.floor((m||0)/60)%24).padStart(2,'0') + ':' + String((m||0)%60).padStart(2,'0');
+        }
+        function timeStrToMin(s) {
+            if (!s) return 0;
+            const parts = s.split(':').map(Number);
+            return (parts[0]||0)*60 + (parts[1]||0);
         }
 
         function addProfilePoint() {
@@ -823,7 +1019,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 alert('Maximum 12 points allowed');
                 return;
             }
-            const defaultTime = customProfile.mode === 0 ? 22 : 0;
+            const defaultTime = 0;  // 0 minutes elapsed or 0%
             customProfile.points.push({ time: defaultTime, temp: 20 });
             renderProfilePoints();
             drawProfilePreview();
@@ -848,15 +1044,20 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 const div = document.createElement('div');
                 div.className = 'profile-point';
 
-                const timeLabel = customProfile.mode === 0 ? 'Hour' : '%';
-                const timeMax = customProfile.mode === 0 ? 23 : 100;
+                let timeInput;
+                if (customProfile.mode === 0) {
+                    const h = Math.floor((pt.time||0)/60);
+                    const m = (pt.time||0)%60;
+                    timeInput = `<input type="number" min="0" max="24" value="${h}" onchange="updateProfilePoint(${i},'time',this.value*60+parseInt(this.nextElementSibling.nextElementSibling.value||0))" style="width:45px"><span style="color:#a89080">h</span><input type="number" min="0" max="59" value="${m}" onchange="updateProfilePoint(${i},'time',parseInt(this.previousElementSibling.previousElementSibling.value||0)*60+parseInt(this.value))" style="width:45px"><span style="color:#a89080">m</span>`;
+                } else {
+                    timeInput = `<input type="number" min="0" max="100" value="${pt.time}" onchange="updateProfilePoint(${i},'time',this.value)" style="width:60px"><span style="color:#a89080">%</span>`;
+                }
 
                 div.innerHTML = `
                     <span style="color:#a89080;width:30px">#${i+1}</span>
-                    <span style="color:#a89080">${timeLabel}:</span>
-                    <input type="number" min="0" max="${timeMax}" value="${pt.time}" onchange="updateProfilePoint(${i},'time',this.value)">
-                    <span style="color:#a89080">Temp:</span>
-                    <input type="number" min="15" max="30" step="0.5" value="${pt.temp}" onchange="updateProfilePoint(${i},'temp',this.value)">
+                    ${timeInput}
+                    <span style="color:#a89080">→</span>
+                    <input type="number" min="${currentTempLimits.min}" max="${currentTempLimits.max}" step="0.5" value="${pt.temp}" onchange="updateProfilePoint(${i},'temp',this.value)">
                     <span style="color:#a89080">°C</span>
                     <button class="remove-btn" onclick="removeProfilePoint(${i})">×</button>
                 `;
@@ -897,8 +1098,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
             if (maxY - minY < 4) { minY -= 1; maxY += 1; }
 
             // X axis range
-            const minX = customProfile.mode === 0 ? 0 : 0;
-            const maxX = customProfile.mode === 0 ? 24 : 100;
+            const minX = 0;
+            const maxX = customProfile.mode === 0 ? Math.max(...customProfile.points.map(p => p.time), 60) : 100;
 
             // Grid
             ctx.strokeStyle = '#3d2c1f';
@@ -923,8 +1124,18 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
             // X labels
             ctx.textAlign = 'center';
-            const xLabel = customProfile.mode === 0 ? 'Hour' : '% of night';
-            ctx.fillText(xLabel, w/2, h - 3);
+            if (customProfile.mode === 0) {
+                // Elapsed hour tick marks
+                const maxMin = Math.max(...customProfile.points.map(p => p.time), 60);
+                const step = maxMin <= 120 ? 30 : maxMin <= 360 ? 60 : 120;
+                for (let mins = 0; mins <= maxX; mins += step) {
+                    const x = padding.left + (mins / maxX) * chartW;
+                    const label = mins < 60 ? mins + 'm' : (mins/60) + 'h';
+                    ctx.fillText(label, x, h - 3);
+                }
+            } else {
+                ctx.fillText('% of night', w/2, h - 3);
+            }
 
             // Draw curve
             ctx.strokeStyle = '#f5a623';
@@ -951,9 +1162,9 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         async function fetchProfiles() {
             try {
-                const res = await fetch(API + '/api/profiles');
+                const res = await apiFetch(API + '/api/profiles');
                 const data = await res.json();
-                allProfiles = data.filter(p => p.index !== undefined);
+                allProfiles = (data.profiles || []).filter(p => p.index !== undefined);
 
                 // Update profile selector dropdown
                 const select = document.getElementById('profileSelect');
@@ -971,7 +1182,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         async function loadProfile(index) {
             try {
-                const res = await fetch(API + '/api/profile?index=' + index);
+                const res = await apiFetch(API + '/api/profile?index=' + index);
                 const data = await res.json();
 
                 customProfile.index = data.index || 0;
@@ -1008,7 +1219,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
             customProfile.wakeHour = parseInt(document.getElementById('wakeHour').value);
             customProfile.wakeMinute = parseInt(document.getElementById('wakeMin').value);
 
-            await fetch(API + '/api/profile', {
+            await apiFetch(API + '/api/profile', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1030,7 +1241,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function saveWifi() {
-            await fetch(API + '/api/wifi', {
+            await apiFetch(API + '/api/wifi', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1043,14 +1254,14 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         async function factoryReset() {
             if (confirm('This will erase all settings. Continue?')) {
-                await fetch(API + '/api/reset', { method: 'POST' });
+                await apiFetch(API + '/api/reset', { method: 'POST' });
                 alert('Factory reset complete. Device will restart...');
             }
         }
 
         async function saveTimezone() {
             const tz = document.getElementById('timezone').value;
-            await fetch(API + '/api/settings', {
+            await apiFetch(API + '/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ timezone: tz })
@@ -1058,24 +1269,9 @@ static const char index_html[] PROGMEM = R"rawliteral(
             alert('Timezone saved!');
         }
 
-        async function savePid() {
-            await fetch(API + '/api/settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    pid: {
-                        kp: parseFloat(document.getElementById('pidKp').value),
-                        ki: parseFloat(document.getElementById('pidKi').value),
-                        kd: parseFloat(document.getElementById('pidKd').value)
-                    }
-                })
-            });
-            alert('PID settings saved!');
-        }
-
         async function fetchSettings() {
             try {
-                const res = await fetch(API + '/api/settings');
+                const res = await apiFetch(API + '/api/settings');
                 const data = await res.json();
                 if (data.pid) {
                     document.getElementById('pidKp').value = data.pid.kp;
@@ -1096,12 +1292,128 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     document.getElementById('settingAutoShutoffHrs').value = data.session.autoShutoffHours || 12;
                 }
                 if (data.tempLimits) {
-                    document.getElementById('settingTempMin').value = data.tempLimits.min || 10;
-                    document.getElementById('settingTempMax').value = data.tempLimits.max || 40;
+                    const tMin = data.tempLimits.min || 5;
+                    const tMax = data.tempLimits.max || 40;
+                    document.getElementById('settingTempMin').value = tMin;
+                    document.getElementById('settingTempMax').value = tMax;
+                    currentTempLimits = { min: tMin, max: tMax };
+                    const slider = document.getElementById('modalTempSlider');
+                    slider.min = tMin; slider.max = tMax;
+                    if (parseFloat(slider.value) < tMin) { slider.value = tMin; document.getElementById('modalTempValue').textContent = tMin.toFixed(1) + '°C'; }
+                    if (parseFloat(slider.value) > tMax) { slider.value = tMax; document.getElementById('modalTempValue').textContent = tMax.toFixed(1) + '°C'; }
+                    document.getElementById('modalAlarmTemp').min = tMin;
+                    document.getElementById('modalAlarmTemp').max = tMax;
+                }
+                if (data.pumpSafetyBypassed !== undefined) {
+                    document.getElementById('settingPumpSafetyBypass').checked = data.pumpSafetyBypassed;
+                }
+                if (data.peltierSwapped !== undefined) {
+                    document.getElementById('settingPeltierSwap').checked = data.peltierSwapped;
+                }
+                if (data.pump) {
+                    document.getElementById('settingPumpRunoffSec').value = data.pump.runoffSeconds || 30;
+                }
+                if (data.control) {
+                    document.getElementById('settingSwitchover').value = (data.control.switchover || 2.5).toFixed(1);
+                    document.getElementById('settingFFHeat').value = (data.control.ffHeat || 0).toFixed(1);
+                    document.getElementById('settingFFCool').value = (data.control.ffCool || 0).toFixed(1);
+                    document.getElementById('settingAmbient').value = (data.control.ambient || 20).toFixed(1);
+                    document.getElementById('settingBodyHeat').value = (data.control.bodyHeat || 14).toFixed(1);
+                    document.getElementById('settingIntegralClamp').value = Math.round((data.control.integralClamp || 0.3) * 100);
                 }
             } catch (e) {
                 console.error('Settings fetch failed:', e);
             }
+            // Fetch sensors separately
+            try {
+                const sRes = await apiFetch(API + '/api/sensors');
+                const sList = await sRes.json();
+                const container = document.getElementById('sensorList');
+                if (!sList.length) { container.textContent = 'No sensors found'; return; }
+                let html = '';
+                sList.forEach(s => {
+                    const roleOpts = ['none','primary','ambient'];
+                    const roleLabels = ['Unassigned','Primary (water)','Ambient (room)'];
+                    let sel = '<select onchange="setSensorRole(&quot;'+s.addr+'&quot;,this.value)" style="background:#2a1a0e;color:#d4c4b0;border:1px solid #5a3e2e;border-radius:4px;padding:2px 4px">';
+                    roleOpts.forEach((r,i) => { sel += '<option value="'+r+'"'+(s.role===r?' selected':'')+'>'+roleLabels[i]+'</option>'; });
+                    sel += '</select>';
+                    const temp = s.connected ? s.temperature.toFixed(1)+'°C' : 'disconnected';
+                    html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #3d2c1f">';
+                    html += '<span style="font-family:monospace;font-size:11px">'+s.addr+'</span>';
+                    html += '<span style="margin:0 8px">'+temp+'</span>';
+                    html += sel + '</div>';
+                });
+                container.innerHTML = html;
+            } catch (e) { console.error('Sensors fetch failed:', e); }
+        }
+
+        function calibrateFF() {
+            const result = document.getElementById('ffCalibResult');
+            const ambient = parseFloat(document.getElementById('settingAmbient').value) || 20;
+            const bodyHeat = parseFloat(document.getElementById('settingBodyHeat').value) || 14;
+            const data = chartData.data;
+            const iMs = chartData.intervalMs || 10000;
+            const windowSize = Math.max(2, Math.ceil(60000 / iMs));  // 1 minute of samples
+            if (!data || data.length < windowSize) {
+                result.style.display = 'block';
+                result.textContent = 'Not enough history data. Run the system for a while first.';
+                return;
+            }
+            // Find stable points: max temp delta < 0.2°C over 1 minute window
+            let heatSamples = [], coolSamples = [];
+            for (let i = windowSize - 1; i < data.length; i++) {
+                const d = data[i];
+                if (d.t === null || isNaN(d.t) || d.p === undefined) continue;
+                // Check stability: all samples in window within 0.2°C of each other
+                let wMin = d.t, wMax = d.t, stable = true;
+                for (let j = i - windowSize + 1; j < i; j++) {
+                    if (data[j].t === null || isNaN(data[j].t)) { stable = false; break; }
+                    if (data[j].t < wMin) wMin = data[j].t;
+                    if (data[j].t > wMax) wMax = data[j].t;
+                }
+                if (!stable || (wMax - wMin) > 0.2) continue;
+                // Guess effective ambient: use ambient + body heat if cooling
+                const effAmb = (d.p < 0 || (d.g < ambient + 5)) ? ambient + bodyHeat : ambient;
+                const tempDiff = d.g - effAmb;
+                const pwr = d.p;
+                if (tempDiff > 0.5 && pwr > 0) {
+                    heatSamples.push(pwr / tempDiff);
+                } else if (tempDiff < -0.5 && pwr < 0) {
+                    coolSamples.push((-pwr) / (-tempDiff));
+                }
+            }
+            let heatGain = 0, coolGain = 0;
+            let heatN = heatSamples.length, coolN = coolSamples.length;
+            if (heatN > 0) heatGain = heatSamples.reduce((a,b) => a+b, 0) / heatN;
+            if (coolN > 0) coolGain = coolSamples.reduce((a,b) => a+b, 0) / coolN;
+            // Underestimate by 7.5%
+            heatGain *= 0.925;
+            coolGain *= 0.925;
+            result.style.display = 'block';
+            if (heatN === 0 && coolN === 0) {
+                result.textContent = 'No stable data found. Need periods where temp varies < 0.2°C over 1 minute.';
+                return;
+            }
+            let msg = 'Calculated (−7.5%): ';
+            msg += 'Heat ' + heatGain.toFixed(1) + '%/°C (' + heatN + ' pts)';
+            msg += ', Cool ' + coolGain.toFixed(1) + '%/°C (' + coolN + ' pts)';
+            msg += '<br><button class="btn" style="font-size:11px;padding:4px 12px;margin-top:6px" onclick="applyFFCalib(' + heatGain.toFixed(2) + ',' + coolGain.toFixed(2) + ')">Apply</button>';
+            result.innerHTML = msg;
+        }
+
+        function applyFFCalib(heat, cool) {
+            document.getElementById('settingFFHeat').value = heat.toFixed(1);
+            document.getElementById('settingFFCool').value = cool.toFixed(1);
+            document.getElementById('ffCalibResult').style.display = 'none';
+        }
+
+        async function setSensorRole(addr, role) {
+            await apiFetch(API + '/api/sensors', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ addr: addr, role: role })
+            });
+            fetchSettings();
         }
 
         // Settings modal functions
@@ -1115,7 +1427,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function saveAllSettings() {
-            await fetch(API + '/api/settings', {
+            await apiFetch(API + '/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1137,6 +1449,19 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     tempLimits: {
                         min: parseFloat(document.getElementById('settingTempMin').value),
                         max: parseFloat(document.getElementById('settingTempMax').value)
+                    },
+                    pumpSafetyBypassed: document.getElementById('settingPumpSafetyBypass').checked,
+                    peltierSwapped: document.getElementById('settingPeltierSwap').checked,
+                    pump: {
+                        runoffSeconds: parseInt(document.getElementById('settingPumpRunoffSec').value)
+                    },
+                    control: {
+                        switchover: parseFloat(document.getElementById('settingSwitchover').value),
+                        ffHeat: parseFloat(document.getElementById('settingFFHeat').value),
+                        ffCool: parseFloat(document.getElementById('settingFFCool').value),
+                        ambient: parseFloat(document.getElementById('settingAmbient').value),
+                        bodyHeat: parseFloat(document.getElementById('settingBodyHeat').value),
+                        integralClamp: parseInt(document.getElementById('settingIntegralClamp').value) / 100
                     }
                 })
             });
@@ -1144,8 +1469,19 @@ static const char index_html[] PROGMEM = R"rawliteral(
             alert('Settings saved!');
         }
 
+        // Current temperature limits (updated from settings, used by sliders)
+        let currentTempLimits = { min: 5, max: 40 };
+
         // Temperature chart
-        let chartData = { temps: [], targets: [] };
+        let chartData = { data: [], intervalMs: 30000 };
+        let historyRangeMinutes = 360; // 6h default
+
+        function setHistoryRange(minutes, btn) {
+            historyRangeMinutes = minutes;
+            document.querySelectorAll('.chart-range-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            drawChart();
+        }
 
         function drawChart() {
             const canvas = document.getElementById('tempChart');
@@ -1156,13 +1492,20 @@ static const char index_html[] PROGMEM = R"rawliteral(
             ctx.scale(2, 2);
 
             const w = rect.width, h = rect.height;
-            const padding = { top: 20, right: 10, bottom: 25, left: 40 };
+            const padding = { top: 20, right: 10, bottom: 30, left: 40 };
             const chartW = w - padding.left - padding.right;
             const chartH = h - padding.top - padding.bottom;
 
             ctx.clearRect(0, 0, w, h);
 
-            if (chartData.temps.length < 2) {
+            // Slice to selected time range
+            const iMs = chartData.intervalMs || 30000;
+            const maxEntries = Math.ceil(historyRangeMinutes * 60000 / iMs);
+            const vis = chartData.data.slice(-maxEntries);
+            const temps = vis.map(d => d.t);
+            const targets = vis.map(d => d.g);
+
+            if (vis.length < 2) {
                 ctx.fillStyle = '#888';
                 ctx.font = '14px sans-serif';
                 ctx.textAlign = 'center';
@@ -1170,7 +1513,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 return;
             }
 
-            const allVals = [...chartData.temps, ...chartData.targets].filter(v => !isNaN(v));
+            const allVals = [...temps, ...targets].filter(v => v !== null && !isNaN(v));
             if (allVals.length === 0) {
                 ctx.fillStyle = '#888';
                 ctx.font = '14px sans-serif';
@@ -1178,10 +1521,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 ctx.fillText('No valid data...', w/2, h/2);
                 return;
             }
-            let minY = Math.min(...allVals) - 1;
-            let maxY = Math.max(...allVals) + 1;
-            if (maxY - minY < 5) { minY -= 2; maxY += 2; }
+            let minY = Math.min(...allVals) - 0.3;
+            let maxY = Math.max(...allVals) + 0.3;
 
+            // Horizontal grid lines
             ctx.strokeStyle = '#3d2c1f';
             ctx.lineWidth = 1;
             for (let i = 0; i <= 4; i++) {
@@ -1192,6 +1535,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 ctx.stroke();
             }
 
+            // Y-axis labels
             ctx.fillStyle = '#888';
             ctx.font = '11px sans-serif';
             ctx.textAlign = 'right';
@@ -1201,42 +1545,190 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 ctx.fillText(val.toFixed(1), padding.left - 5, y + 4);
             }
 
-            ctx.textAlign = 'center';
-            ctx.fillText('Temperature History', w/2, h - 5);
+            // X-axis time labels (5 ticks: oldest to now)
+            ctx.fillStyle = '#888';
+            ctx.font = '10px sans-serif';
+            const totalMs = vis.length * iMs;
+            const tickCount = 5;
+            for (let i = 0; i < tickCount; i++) {
+                const frac = i / (tickCount - 1);
+                const x = padding.left + frac * chartW;
+                const ageMs = totalMs * (1 - frac);
+                let label;
+                if (ageMs < 90000) {
+                    label = 'now';
+                } else {
+                    const ageMin = Math.round(ageMs / 60000);
+                    label = ageMin >= 60 ? '-' + Math.round(ageMin / 60) + 'h' : '-' + ageMin + 'm';
+                }
+                ctx.textAlign = i === 0 ? 'left' : i === tickCount - 1 ? 'right' : 'center';
+                ctx.fillText(label, x, padding.top + chartH + 14);
+                // Tick mark
+                ctx.strokeStyle = '#5a3e2e';
+                ctx.beginPath();
+                ctx.moveTo(x, padding.top + chartH);
+                ctx.lineTo(x, padding.top + chartH + 4);
+                ctx.stroke();
+            }
 
             function drawLine(data, color) {
                 ctx.strokeStyle = color;
                 ctx.lineWidth = 2;
                 ctx.beginPath();
                 data.forEach((val, i) => {
-                    if (isNaN(val)) return;
+                    if (val === null || isNaN(val)) return;
                     const x = padding.left + (i / (data.length - 1)) * chartW;
                     const y = padding.top + ((maxY - val) / (maxY - minY)) * chartH;
-                    if (i === 0 || isNaN(data[i-1])) ctx.moveTo(x, y);
+                    if (i === 0 || data[i-1] === null || isNaN(data[i-1])) ctx.moveTo(x, y);
                     else ctx.lineTo(x, y);
                 });
                 ctx.stroke();
             }
 
-            drawLine(chartData.targets, '#8bc34a');
-            drawLine(chartData.temps, '#f5a623');
+            drawLine(targets, '#8bc34a');
+            drawLine(temps, '#f5a623');
+
+            // Draw cursor line if set
+            if (chartCursorIdx >= 0 && chartCursorIdx < vis.length) {
+                const cx = padding.left + (chartCursorIdx / (vis.length - 1)) * chartW;
+                ctx.strokeStyle = 'rgba(212,196,176,0.4)';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(cx, padding.top);
+                ctx.lineTo(cx, padding.top + chartH);
+                ctx.stroke();
+            }
+
+            // Store chart params for click handler
+            canvas._chartParams = { vis, padding, chartW, chartH, iMs, w, h };
         }
 
-        async function fetchHistory() {
+        let chartCursorIdx = -1;
+
+        // Chart click handler: show Peltier output at clicked point with cursor line
+        (function() {
+            const canvas = document.getElementById('tempChart');
+            let tooltip = document.getElementById('chartTooltip');
+            if (!tooltip) {
+                tooltip = document.createElement('div');
+                tooltip.id = 'chartTooltip';
+                tooltip.style.cssText = 'position:absolute;background:#2a1a0e;border:1px solid #5a3e2e;color:#d4c4b0;padding:4px 8px;border-radius:4px;font-size:12px;pointer-events:none;display:none;z-index:10;white-space:nowrap';
+                canvas.parentElement.style.position = 'relative';
+                canvas.parentElement.appendChild(tooltip);
+            }
+            canvas.addEventListener('click', function(e) {
+                const p = canvas._chartParams;
+                if (!p || !p.vis.length) { tooltip.style.display = 'none'; chartCursorIdx = -1; drawChart(); return; }
+                const rect = canvas.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                const dataX = (x - p.padding.left) / p.chartW;
+                if (dataX < 0 || dataX > 1) { tooltip.style.display = 'none'; chartCursorIdx = -1; drawChart(); return; }
+                const idx = Math.round(dataX * (p.vis.length - 1));
+                const d = p.vis[idx];
+                if (!d) { tooltip.style.display = 'none'; chartCursorIdx = -1; drawChart(); return; }
+                chartCursorIdx = idx;
+                const pct = d.p !== undefined ? d.p : 0;
+                const label = pct > 0 ? 'Heat ' + pct + '%' : pct < 0 ? 'Cool ' + (-pct) + '%' : 'Off';
+                const tempStr = d.t !== null ? d.t.toFixed(1) + '°C' : '--';
+                const ageMs = (p.vis.length - 1 - idx) * p.iMs;
+                const ageMin = Math.round(ageMs / 60000);
+                const ageStr = ageMin >= 60 ? Math.floor(ageMin/60) + 'h' + (ageMin%60 ? (ageMin%60)+'m' : '') + ' ago' : ageMin + 'm ago';
+                tooltip.textContent = tempStr + ' | ' + label + ' | ' + ageStr;
+                tooltip.style.display = 'block';
+                drawChart();
+                // Position tooltip after redraw
+                tooltip.style.left = Math.min(x, p.w - tooltip.offsetWidth - 5) + 'px';
+                tooltip.style.top = (y - 30) + 'px';
+            });
+            canvas.addEventListener('mouseleave', function() { tooltip.style.display = 'none'; chartCursorIdx = -1; drawChart(); });
+        })();
+
+        function fetchHistory() { return guardedFetch('history', _fetchHistory); }
+        async function _fetchHistory() {
             try {
-                const res = await fetch(API + '/api/history');
-                const data = await res.json();
-                chartData.temps = data.map(d => d.t);
-                chartData.targets = data.map(d => d.g);
+                const res = await apiFetch(API + '/api/history');
+                const resp = await res.json();
+                if (Array.isArray(resp)) {
+                    // Legacy format fallback
+                    chartData.data = resp;
+                    chartData.intervalMs = 30000;
+                } else {
+                    chartData.data = resp.data || [];
+                    chartData.intervalMs = resp.intervalMs || 30000;
+                }
                 drawChart();
             } catch (e) { console.error('History fetch failed:', e); }
         }
 
+        // --- System Log ---
+        let logNextIndex = 0;
+        let logFilter = -1;  // -1 = all
+        const logLevels = ['INF', 'WRN', 'ERR'];
+        const logClasses = ['log-info', 'log-warn', 'log-error'];
+
+        function setLogFilter(level, btn) {
+            logFilter = level;
+            document.querySelectorAll('.log-controls button:not(:last-of-type)').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            // Re-apply filter to existing entries
+            document.querySelectorAll('.log-entry').forEach(el => {
+                const elLevel = parseInt(el.dataset.level);
+                el.style.display = (logFilter === -1 || elLevel === logFilter) ? '' : 'none';
+            });
+        }
+
+        function clearLogDisplay() {
+            document.getElementById('logArea').innerHTML = '';
+        }
+
+        function formatLogTime(ms) {
+            const s = Math.floor(ms / 1000);
+            const h = Math.floor(s / 3600) % 24;
+            const m = Math.floor(s / 60) % 60;
+            const sec = s % 60;
+            return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' + String(sec).padStart(2,'0');
+        }
+
+        function fetchLogs() { return guardedFetch('logs', _fetchLogs); }
+        async function _fetchLogs() {
+            try {
+                const res = await apiFetch(API + '/api/logs?after=' + logNextIndex);
+                const data = await res.json();
+                const area = document.getElementById('logArea');
+                const autoScroll = document.getElementById('logAutoScroll').checked;
+
+                data.logs.forEach(entry => {
+                    const div = document.createElement('div');
+                    div.className = 'log-entry ' + logClasses[entry.l];
+                    div.dataset.level = entry.l;
+                    div.innerHTML = '<span class="log-time">' + formatLogTime(entry.t) + '</span><span class="log-level">' + logLevels[entry.l] + '</span>' + entry.m.replace(/</g,'&lt;');
+                    if (logFilter !== -1 && entry.l !== logFilter) div.style.display = 'none';
+                    area.appendChild(div);
+                });
+
+                // Trim old entries from DOM (keep max 200)
+                while (area.children.length > 200) area.removeChild(area.firstChild);
+
+                if (autoScroll && data.logs.length > 0) {
+                    area.scrollTop = area.scrollHeight;
+                }
+
+                logNextIndex = data.next;
+            } catch (e) { console.error('Log fetch failed:', e); }
+        }
+
+        // Stagger initial requests to avoid exhausting ESP connection pool
         fetchStatus();
-        fetchHistory();
-        fetchSettings();
-        setInterval(fetchStatus, 2000);
-        setInterval(fetchHistory, 60000);
+        setTimeout(fetchHistory, 500);
+        setTimeout(fetchSettings, 1000);
+        setTimeout(fetchLogs, 1500);
+
+        // Store interval IDs for cleanup on page hide/reload
+        pollIntervals.push(setInterval(fetchStatus, 2000));
+        pollIntervals.push(setInterval(fetchHistory, 60000));
+        pollIntervals.push(setInterval(fetchLogs, 3000));
+
         window.addEventListener('resize', drawChart);
     </script>
 </body>
@@ -1244,15 +1736,19 @@ static const char index_html[] PROGMEM = R"rawliteral(
 )rawliteral";
 
 void web_server_init(void) {
+    // Load configurable auto-shutoff from storage
+    uint8_t hours = storage_get_auto_shutoff_hours();
+    autoShutoffMs = (unsigned long)hours * 3600000UL;
+
     setupRoutes();
-    Serial.println("[WebServer] Initialized");
+    sys_log(LOG_INFO, "WebServer initialized (auto-shutoff %uh)", hours);
 }
 
 void web_server_start(void) {
     if (!serverRunning) {
         server.begin();
         serverRunning = true;
-        Serial.println("[WebServer] Started");
+        sys_log(LOG_INFO, "WebServer started");
     }
 }
 
@@ -1260,7 +1756,7 @@ void web_server_stop(void) {
     if (serverRunning) {
         server.end();
         serverRunning = false;
-        Serial.println("[WebServer] Stopped");
+        sys_log(LOG_INFO, "WebServer stopped");
     }
 }
 
@@ -1269,9 +1765,11 @@ bool web_server_is_running(void) {
 }
 
 static void setupRoutes(void) {
-    // Serve main page
+    // Serve main page directly from PROGMEM (flash) without heap copy.
+    // send_P() streams the content in chunks, avoiding a ~50KB heap allocation
+    // that would crash on the ESP32-C3's limited RAM.
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
-        request->send(200, "text/html", index_html);
+        request->send(200, "text/html", (const uint8_t*)index_html, sizeof(index_html) - 1);
     });
 
     // API: Get status
@@ -1313,7 +1811,77 @@ static void setupRoutes(void) {
     // API: Get temperature history
     server.on("/api/history", HTTP_GET, handleGetHistory);
 
+    // API: Get sensor list
+    server.on("/api/sensors", HTTP_GET, [](AsyncWebServerRequest* request) {
+        String response = "[";
+        uint8_t count = temperature_get_sensor_count();
+        for (uint8_t i = 0; i < count; i++) {
+            SensorInfo info;
+            if (!temperature_get_sensor_info(i, &info)) continue;
+            if (i > 0) response += ',';
+            char addr[24];
+            temperature_format_address(info.address, addr, sizeof(addr));
+            const char* roleStr = info.role == SENSOR_ROLE_PRIMARY ? "primary" :
+                                  info.role == SENSOR_ROLE_AMBIENT ? "ambient" : "none";
+            response += "{\"addr\":\"";
+            response += addr;
+            response += "\",\"temperature\":";
+            response += isnan(info.temperature) ? "null" : String(info.temperature, 1);
+            response += ",\"role\":\"";
+            response += roleStr;
+            response += "\",\"connected\":";
+            response += info.connected ? "true" : "false";
+            response += '}';
+        }
+        response += "]";
+        request->send(200, "application/json", response);
+    });
+
+    // API: Set sensor role
+    server.on("/api/sensors", HTTP_POST, [](AsyncWebServerRequest* request) {},
+        NULL, [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t, size_t) {
+            JsonDocument doc;
+            if (deserializeJson(doc, data, len)) {
+                request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+                return;
+            }
+            const char* addrStr = doc["addr"] | "";
+            const char* roleStr = doc["role"] | "none";
+
+            // Parse address from "XX:XX:XX:XX:XX:XX:XX:XX"
+            uint8_t addr[8];
+            if (strlen(addrStr) < 23) {
+                request->send(400, "application/json", "{\"error\":\"Invalid address\"}");
+                return;
+            }
+            for (int i = 0; i < 8; i++) {
+                addr[i] = (uint8_t)strtoul(addrStr + i * 3, NULL, 16);
+            }
+
+            SensorRole role = SENSOR_ROLE_NONE;
+            if (strcmp(roleStr, "primary") == 0) role = SENSOR_ROLE_PRIMARY;
+            else if (strcmp(roleStr, "ambient") == 0) role = SENSOR_ROLE_AMBIENT;
+
+            temperature_set_role(addr, role);
+            request->send(200, "application/json", "{\"success\":true}");
+        });
+
     // API: Get custom profile
+    // API: End pre-warm and start profile (register before /api/profile to avoid prefix match)
+    server.on("/api/profile/start", HTTP_POST, [](AsyncWebServerRequest* request) {},
+        NULL, [](AsyncWebServerRequest* request, uint8_t*, size_t, size_t, size_t) {
+            custom_profile_end_prewarm();
+            pid_set_occupied(true);
+            request->send(200, "application/json", "{\"success\":true}");
+        });
+
+    // API: Toggle bed occupied state (for steady-temp mode)
+    server.on("/api/occupied", HTTP_POST, [](AsyncWebServerRequest* request) {},
+        NULL, [](AsyncWebServerRequest* request, uint8_t*, size_t, size_t, size_t) {
+            pid_set_occupied(!pid_get_occupied());
+            request->send(200, "application/json", "{\"success\":true}");
+        });
+
     server.on("/api/profile", HTTP_GET, handleGetProfile);
 
     // API: Set custom profile
@@ -1327,22 +1895,63 @@ static void setupRoutes(void) {
     server.on("/api/profiles/active", HTTP_POST, [](AsyncWebServerRequest* request) {},
         NULL, handleSetActiveProfile);
 
-    // 404 handler
+    // API: Get system logs
+    server.on("/api/logs", HTTP_GET, [](AsyncWebServerRequest* request) {
+        uint32_t afterIndex = 0;
+        if (request->hasParam("after")) {
+            afterIndex = request->getParam("after")->value().toInt();
+        }
+        String json;
+        sys_log_get_json(afterIndex, json);
+        request->send(200, "application/json", json);
+    });
+
+    // Captive portal detection endpoints - respond with redirect to our page
+    // Android
+    server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->redirect("http://192.168.4.1/");
+    });
+    server.on("/gen_204", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->redirect("http://192.168.4.1/");
+    });
+    // iOS / macOS
+    server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->redirect("http://192.168.4.1/");
+    });
+    // Windows
+    server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->redirect("http://192.168.4.1/");
+    });
+
+    // 404 handler - in AP mode, redirect to main page (captive portal fallback)
     server.onNotFound([](AsyncWebServerRequest* request) {
-        request->send(404, "application/json", "{\"error\":\"Not found\"}");
+        if (wifi_get_state() == WIFI_STATE_AP_MODE) {
+            request->redirect("http://192.168.4.1/");
+        } else {
+            request->send(404, "application/json", "{\"error\":\"Not found\"}");
+        }
     });
 }
 
 static void handleGetStatus(AsyncWebServerRequest* request) {
     JsonDocument doc;
 
-    doc["temperature"] = temperature_get();
+    doc["temperature"] = temperature_get_cached();
+    float ambTemp = temperature_get_ambient();
+    if (!isnan(ambTemp)) doc["ambientTemp"] = ambTemp;
     doc["target"] = pid_get_setpoint();
     doc["mode"] = (int)currentMode;
 
     ActuatorState state = actuators_get_state();
     doc["peltier"]["mode"] = (int)state.peltierMode;
     doc["peltier"]["duty"] = state.peltierDuty;
+    float ff, pt, it, dt; bool bb;
+    pid_get_terms(&ff, &pt, &it, &dt, &bb);
+    doc["peltier"]["ff"] = ff;
+    doc["peltier"]["p"] = pt;
+    doc["peltier"]["i"] = it;
+    doc["peltier"]["d"] = dt;
+    doc["peltier"]["bb"] = bb;
     doc["fan"] = state.fanOn;
     doc["pump"] = state.pumpOn;
     doc["pumpRpm"] = state.pumpRpm;
@@ -1350,10 +1959,11 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     doc["enabled"] = state.enabled;
 
     // Session time remaining (for auto-shutoff display)
-    if (sessionStartTime > 0 && currentMode == MODE_ON) {
-        unsigned long elapsed = millis() - sessionStartTime;
-        if (elapsed < AUTO_SHUTOFF_MS) {
-            doc["sessionRemaining"] = (AUTO_SHUTOFF_MS - elapsed) / 60000;  // Minutes
+    // Uses lastActivityTime to match actual shutoff logic in pidTask
+    if (lastActivityTime > 0 && currentMode == MODE_ON) {
+        unsigned long elapsed = millis() - lastActivityTime;
+        if (elapsed < autoShutoffMs) {
+            doc["sessionRemaining"] = (autoShutoffMs - elapsed) / 60000;  // Minutes
         } else {
             doc["sessionRemaining"] = 0;
         }
@@ -1389,12 +1999,15 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     CustomProfile profile;
     custom_profile_get(&profile, activeIdx);
     doc["profile"]["active"] = custom_profile_is_active();
+    doc["profile"]["preWarming"] = custom_profile_is_prewarming();
     doc["profile"]["index"] = activeIdx;
     doc["profile"]["name"] = profile.name;
     doc["profile"]["mode"] = (int)profile.mode;
     doc["profile"]["wakeHour"] = profile.wakeHour;
     doc["profile"]["wakeMinute"] = profile.wakeMinute;
     doc["profile"]["progress"] = custom_profile_get_progress();
+
+    doc["occupied"] = pid_get_occupied();
 
     String response;
     serializeJson(doc, response);
@@ -1416,7 +2029,7 @@ static void handleSetTarget(AsyncWebServerRequest* request, uint8_t* data, size_
         pid_set_setpoint(target);
         storage_set_target_temp(target);
         lastActivityTime = millis();  // Ping: reset auto-shutoff timer
-        Serial.println("[WebServer] Target changed - activity ping recorded");
+        sys_log(LOG_INFO, "Target changed - activity ping");
         request->send(200, "application/json", "{\"success\":true}");
     } else {
         request->send(400, "application/json", "{\"error\":\"Missing target\"}");
@@ -1436,29 +2049,31 @@ static void handleSetMode(AsyncWebServerRequest* request, uint8_t* data, size_t 
     if (doc["mode"].is<int>()) {
         OperatingMode newMode = (OperatingMode)(int)doc["mode"];
 
-        // Track session start for auto-shutoff
+        // Track session for auto-shutoff
         if (newMode == MODE_ON && currentMode == MODE_OFF) {
-            sessionStartTime = millis();
             lastActivityTime = millis();  // Ping: starting session counts as activity
-            Serial.println("[WebServer] Session started - 12h auto-shutoff active");
+            bool preWarm = doc["preWarm"] | false;
+            custom_profile_start_session(preWarm);
+            // Pre-warm = bed unoccupied; no pre-warm = user already in bed
+            if (!preWarm) pid_set_occupied(true);
+            sys_log(LOG_INFO, "Session started - 12h auto-shutoff active");
         } else if (newMode == MODE_OFF) {
             // Stopping session = IMMEDIATE shutoff (no lingering heat)
-            sessionStartTime = 0;
             lastActivityTime = 0;  // Clear activity to prevent restart
             actuators_enable(false);
             pid_enable(false);
-            Serial.println("[WebServer] Session stopped - heating disabled immediately");
+            pid_set_occupied(false);
+            sys_log(LOG_INFO, "Session stopped - heating disabled");
         }
 
         currentMode = newMode;
         storage_set_mode((uint8_t)currentMode);
 
+        // For MODE_OFF, disable immediately for safety
+        // For MODE_ON, pidTask enables actuators on next cycle
         if (currentMode == MODE_OFF) {
             actuators_enable(false);
             pid_enable(false);
-        } else {
-            actuators_enable(true);
-            pid_enable(true);
         }
 
         request->send(200, "application/json", "{\"success\":true}");
@@ -1528,13 +2143,50 @@ static void handleGetSettings(AsyncWebServerRequest* request) {
     doc["pid"]["ki"] = ki;
     doc["pid"]["kd"] = kd;
 
-    doc["tempMin"] = TEMP_MIN;
-    doc["tempMax"] = TEMP_MAX;
+    float tMin, tMax;
+    pid_get_temp_limits(&tMin, &tMax);
+    doc["tempLimits"]["min"] = tMin;
+    doc["tempLimits"]["max"] = tMax;
 
     // Timezone
     char tz[64];
     scheduler_get_timezone(tz, sizeof(tz));
     doc["timezone"] = tz;
+
+    // Pump safety bypass
+    doc["pumpSafetyBypassed"] = pump_safety_get_bypass();
+
+    // Peltier polarity swap
+    doc["peltierSwapped"] = peltier_get_swapped();
+
+    // Alarm timings
+    ThermalAlarmConfig alarmCfg;
+    thermal_alarm_get(&alarmCfg);
+    doc["alarm"]["preMinutes"] = alarmCfg.rampMinutes;
+    doc["alarm"]["shutoffMinutes"] = alarmCfg.shutoffMinutes;
+
+    // Alarm pin
+    bool pinEn; uint16_t pinDur;
+    storage_get_alarm_pin(&pinEn, &pinDur);
+    doc["alarm"]["pinEnabled"] = pinEn;
+    doc["alarm"]["pinDuration"] = pinDur;
+    doc["alarm"]["pinSnooze"] = 5;  // Fixed snooze value (snooze just dismisses alarm)
+
+    // Session auto-shutoff
+    doc["session"]["autoShutoffHours"] = (uint8_t)(autoShutoffMs / 3600000UL);
+
+    // Pump runoff
+    doc["pump"]["runoffSeconds"] = actuators_get_runoff_ms() / 1000;
+
+    // Control settings
+    doc["control"]["switchover"] = pid_get_switchover();
+    float ffH, ffC;
+    pid_get_feedforward(&ffH, &ffC);
+    doc["control"]["ffHeat"] = ffH / 2.55f;  // Convert output-units to %/°C
+    doc["control"]["ffCool"] = ffC / 2.55f;
+    doc["control"]["ambient"] = pid_get_ambient();
+    doc["control"]["bodyHeat"] = pid_get_body_heat();
+    doc["control"]["integralClamp"] = pid_get_integral_clamp();
 
     String response;
     serializeJson(doc, response);
@@ -1561,6 +2213,91 @@ static void handleSetSettings(AsyncWebServerRequest* request, uint8_t* data, siz
 
     if (doc["timezone"].is<const char*>()) {
         scheduler_set_timezone(doc["timezone"]);
+    }
+
+    if (doc["tempLimits"].is<JsonObject>()) {
+        float tMin = doc["tempLimits"]["min"] | TEMP_MIN;
+        float tMax = doc["tempLimits"]["max"] | TEMP_MAX;
+        // Sanity: min must be below max and within hardware safety bounds
+        if (tMin >= TEMP_SAFE_MIN && tMax <= TEMP_SAFE_MAX && tMin < tMax) {
+            pid_set_temp_limits(tMin, tMax);
+            storage_set_temp_limits(tMin, tMax);
+        }
+    }
+
+    if (doc["pumpSafetyBypassed"].is<bool>()) {
+        bool bypass = doc["pumpSafetyBypassed"];
+        pump_safety_set_bypass(bypass);
+        storage_set_pump_safety_bypass(bypass);
+    }
+
+    if (doc["peltierSwapped"].is<bool>()) {
+        bool swapped = doc["peltierSwapped"];
+        peltier_set_swapped(swapped);
+        storage_set_peltier_swapped(swapped);
+    }
+
+    if (doc["alarm"].is<JsonObject>()) {
+        JsonObject alarm = doc["alarm"];
+        if (alarm["preMinutes"].is<int>() || alarm["shutoffMinutes"].is<int>()) {
+            uint8_t rampMin = alarm["preMinutes"] | THERMAL_ALARM_RAMP_MINUTES;
+            uint8_t shutoffMin = alarm["shutoffMinutes"] | THERMAL_ALARM_SHUTOFF_MINUTES;
+            thermal_alarm_set_timings(rampMin, shutoffMin);
+        }
+        if (alarm["pinEnabled"].is<bool>() || alarm["pinDuration"].is<int>()) {
+            bool pinEn = alarm["pinEnabled"] | false;
+            uint16_t pinDur = alarm["pinDuration"] | (uint16_t)60;
+            thermal_alarm_set_pin_config(pinEn, pinDur, 5);
+        }
+    }
+
+    if (doc["session"].is<JsonObject>()) {
+        uint8_t hours = doc["session"]["autoShutoffHours"] | (uint8_t)12;
+        if (hours < 1) hours = 1;
+        if (hours > 24) hours = 24;
+        autoShutoffMs = (unsigned long)hours * 3600000UL;
+        storage_set_auto_shutoff_hours(hours);
+    }
+
+    if (doc["pump"].is<JsonObject>()) {
+        uint32_t runoffSec = doc["pump"]["runoffSeconds"] | (uint32_t)30;
+        if (runoffSec < 5) runoffSec = 5;
+        if (runoffSec > 300) runoffSec = 300;
+        actuators_set_runoff_ms(runoffSec * 1000UL);
+        storage_set_pump_runoff_ms(runoffSec * 1000UL);
+    }
+
+    if (doc["control"].is<JsonObject>()) {
+        JsonObject ctrl = doc["control"];
+        if (ctrl["switchover"].is<float>() || ctrl["switchover"].is<int>()) {
+            float sw = ctrl["switchover"] | 2.5f;
+            pid_set_switchover(sw);
+            storage_set_switchover(sw);
+        }
+        if (ctrl["ffHeat"].is<float>() || ctrl["ffHeat"].is<int>() ||
+            ctrl["ffCool"].is<float>() || ctrl["ffCool"].is<int>()) {
+            float ffHeatPct = ctrl["ffHeat"] | 0.0f;
+            float ffCoolPct = ctrl["ffCool"] | 0.0f;
+            float ffHeatGain = ffHeatPct * 2.55f;
+            float ffCoolGain = ffCoolPct * 2.55f;
+            pid_set_feedforward(ffHeatGain, ffCoolGain);
+            storage_set_feedforward(ffHeatGain, ffCoolGain);
+        }
+        if (ctrl["ambient"].is<float>() || ctrl["ambient"].is<int>()) {
+            float amb = ctrl["ambient"] | 20.0f;
+            pid_set_ambient(amb);
+            storage_set_ambient(amb);
+        }
+        if (ctrl["bodyHeat"].is<float>() || ctrl["bodyHeat"].is<int>()) {
+            float bh = ctrl["bodyHeat"] | 14.0f;
+            pid_set_body_heat(bh);
+            storage_set_body_heat(bh);
+        }
+        if (ctrl["integralClamp"].is<float>() || ctrl["integralClamp"].is<int>()) {
+            float clamp = ctrl["integralClamp"] | 0.3f;
+            pid_set_integral_clamp(clamp);
+            storage_set_integral_clamp(clamp);
+        }
     }
 
     request->send(200, "application/json", "{\"success\":true}");
@@ -1626,13 +2363,19 @@ static void handleFactoryReset(AsyncWebServerRequest* request) {
 static void handleGetHistory(AsyncWebServerRequest* request) {
     size_t count = temp_history_get_count();
 
-    // Build compact JSON array: [{t:temp,g:target}, ...]
-    String response = "[";
-    TempHistoryEntry entry;
+    // Build response in chunks to avoid huge single allocation
+    // Each chunk ~4KB, entries ~30 bytes each = ~130 entries per chunk
+    const size_t CHUNK = 128;
+    String response;
+    response.reserve(CHUNK * 35 + 60);
+    response = "{\"intervalMs\":";
+    response += TEMP_HISTORY_INTERVAL_MS;
+    response += ",\"data\":[";
 
+    TempHistoryEntry entry;
     for (size_t i = 0; i < count; i++) {
         if (temp_history_get_entry(i, &entry)) {
-            if (i > 0) response += ",";
+            if (i > 0) response += ',';
             response += "{\"t\":";
             if (isnan(entry.temperature)) {
                 response += "null";
@@ -1641,11 +2384,16 @@ static void handleGetHistory(AsyncWebServerRequest* request) {
             }
             response += ",\"g\":";
             response += String(entry.target, 1);
-            response += "}";
+            int peltierPct = (int)(entry.peltierDuty * 100.0f / 255.0f + 0.5f);
+            if (entry.peltierMode == 2) peltierPct = -peltierPct;
+            else if (entry.peltierMode == 0) peltierPct = 0;
+            response += ",\"p\":";
+            response += peltierPct;
+            response += '}';
         }
     }
 
-    response += "]";
+    response += "]}";
     request->send(200, "application/json", response);
 }
 
@@ -1741,9 +2489,11 @@ static void handleSetProfile(AsyncWebServerRequest* request, uint8_t* data, size
 
 static void handleGetProfiles(AsyncWebServerRequest* request) {
     JsonDocument doc;
-    JsonArray arr = doc.to<JsonArray>();
 
     uint8_t activeIdx = custom_profile_get_active();
+    doc["activeIndex"] = activeIdx;
+
+    JsonArray arr = doc["profiles"].to<JsonArray>();
 
     for (uint8_t i = 0; i < MAX_PROFILES; i++) {
         CustomProfile profile;
@@ -1757,8 +2507,6 @@ static void handleGetProfiles(AsyncWebServerRequest* request) {
         obj["pointCount"] = profile.pointCount;
         obj["isActive"] = (i == activeIdx);
     }
-
-    doc["activeIndex"] = activeIdx;
 
     String response;
     serializeJson(doc, response);
@@ -1795,7 +2543,11 @@ OperatingMode web_server_get_mode(void) {
 
 void web_server_set_mode(OperatingMode mode) {
     if (mode == MODE_OFF) {
-        sessionStartTime = 0;
+        lastActivityTime = 0;
+        pid_set_occupied(false);
+    } else if (mode == MODE_ON && currentMode == MODE_OFF) {
+        // Starting session (e.g., restored from NVS on boot)
+        lastActivityTime = millis();
     }
     currentMode = mode;
 }
@@ -1805,7 +2557,11 @@ unsigned long web_server_get_last_activity(void) {
     return lastActivityTime;
 }
 
-void web_server_ping_activity(void) {
-    lastActivityTime = millis();
-    Serial.println("[WebServer] Activity ping recorded");
+unsigned long web_server_get_auto_shutoff_ms(void) {
+    return autoShutoffMs;
 }
+
+void web_server_set_auto_shutoff_ms(unsigned long ms) {
+    autoShutoffMs = ms;
+}
+

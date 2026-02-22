@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include "config.h"
+#include "sys_log.h"
 #include "actuators.h"
 #include "temperature.h"
 #include "pid.h"
@@ -22,6 +23,7 @@ typedef enum {
 extern OperatingMode web_server_get_mode(void);
 extern void web_server_set_mode(OperatingMode mode);
 extern unsigned long web_server_get_last_activity(void);
+extern unsigned long web_server_get_auto_shutoff_ms(void);
 
 // Task handles
 static TaskHandle_t tempTaskHandle = NULL;
@@ -43,9 +45,9 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
 
-    Serial.println("\n========================================");
-    Serial.println("  DIY Eight Sleep - Temperature Control");
-    Serial.println("========================================\n");
+    sys_log_init();
+
+    sys_log(LOG_INFO, "DIY Eight Sleep - Temperature Control starting");
 
     // Initialize storage first (loads saved settings)
     storage_init();
@@ -60,10 +62,13 @@ void setup() {
 
     // Initialize actuators (PWM, GPIO)
     actuators_init();
+    actuators_set_runoff_ms(storage_get_pump_runoff_ms());
+    pump_safety_set_bypass(storage_get_pump_safety_bypass());
+    peltier_set_swapped(storage_get_peltier_swapped());
 
     // Initialize temperature sensor
     if (!temperature_init()) {
-        Serial.println("[WARN] No temperature sensor found!");
+        sys_log(LOG_WARN, "No temperature sensor found");
     }
 
     // Initialize PID controller
@@ -77,6 +82,20 @@ void setup() {
         .outputMax = PID_OUTPUT_MAX
     };
     pid_init(&pidConfig);
+
+    // Load target temperature limits
+    float tempMin, tempMax;
+    storage_get_temp_limits(&tempMin, &tempMax);
+    pid_set_temp_limits(tempMin, tempMax);
+
+    // Load control settings
+    pid_set_switchover(storage_get_switchover());
+    float ffHeat, ffCool;
+    storage_get_feedforward(&ffHeat, &ffCool);
+    pid_set_feedforward(ffHeat, ffCool);
+    pid_set_ambient(storage_get_ambient());
+    pid_set_body_heat(storage_get_body_heat());
+    pid_set_integral_clamp(storage_get_integral_clamp());
 
     // Load saved target temperature
     float savedTarget = storage_get_target_temp();
@@ -103,6 +122,7 @@ void setup() {
     web_server_start();
 
     // Create FreeRTOS tasks
+    // Pin all control tasks to Core 0; Arduino loop() runs on Core 1
     xTaskCreatePinnedToCore(
         tempTask,
         "TempTask",
@@ -120,7 +140,7 @@ void setup() {
         NULL,
         TASK_PRIORITY_PID,
         &pidTaskHandle,
-        1  // Core 1
+        0  // Core 0
     );
 
     xTaskCreatePinnedToCore(
@@ -133,14 +153,31 @@ void setup() {
         0  // Core 0
     );
 
-    Serial.println("\n[Main] System initialized");
-    Serial.printf("[Main] IP Address: %s\n", wifi_get_ip().c_str());
-    Serial.printf("[Main] Target: %.1f°C, Mode: %d\n", savedTarget, savedMode);
+    sys_log(LOG_INFO, "System initialized");
+    sys_log(LOG_INFO, "IP: %s", wifi_get_ip().c_str());
+    sys_log(LOG_INFO, "Target: %.1f°C, Mode: %d", savedTarget, savedMode);
 }
 
 void loop() {
     // Handle WiFi connection state
     wifi_loop();
+
+    // Periodic diagnostics every 10 seconds
+    static unsigned long lastDiag = 0;
+    if (millis() - lastDiag > 10000) {
+        lastDiag = millis();
+        WiFiState wstate = wifi_get_state();
+        const char* stateNames[] = {"DISCONNECTED", "AP_MODE", "CONNECTING", "CONNECTED"};
+        Serial.printf("[DIAG] uptime=%lus wifi=%s ip=%s rssi=%d heap=%u\n",
+            millis() / 1000,
+            stateNames[wstate],
+            wifi_get_ip().c_str(),
+            wifi_get_rssi(),
+            ESP.getFreeHeap());
+        if (wstate == WIFI_STATE_CONNECTED) {
+            Serial.printf("[DIAG] http://eightsleep.local or http://%s\n", wifi_get_ip().c_str());
+        }
+    }
 
     // Blink status LED based on state
     static unsigned long lastBlink = 0;
@@ -177,27 +214,36 @@ void loop() {
         display_update();
     }
 
-    delay(100);
+    // Short delay - DNS captive portal needs frequent processing in AP mode
+    delay(10);
 }
 
 // Temperature reading task
 static void tempTask(void* parameter) {
-    Serial.println("[TempTask] Started");
+    sys_log(LOG_INFO, "TempTask started");
 
     static unsigned long lastHistoryLog = 0;
 
     while (true) {
-        // Request async temperature reading
+        // Request async temperature reading (broadcast to all sensors)
         temperature_request_reading();
 
         // Wait for conversion (750ms for 12-bit)
         vTaskDelay(pdMS_TO_TICKS(800));
 
-        // Get the reading
-        float temp = temperature_get();
+        // Read all sensors, then get primary
+        temperature_read_all();
+        float temp = temperature_get_cached();
 
-        // Update pump tachometer
+        // If ambient sensor is connected, auto-update PID ambient
+        float ambientReading = temperature_get_ambient();
+        if (!isnan(ambientReading)) {
+            pid_set_ambient(ambientReading);
+        }
+
+        // Update pump tachometer and runoff timer
         actuators_update_tach();
+        actuators_update_runoff();
 
         if (!isnan(temp)) {
             // Check safety limits
@@ -219,28 +265,28 @@ static void tempTask(void* parameter) {
 
 // PID control task
 static void pidTask(void* parameter) {
-    Serial.println("[PIDTask] Started");
+    sys_log(LOG_INFO, "PIDTask started");
 
     TickType_t lastWakeTime = xTaskGetTickCount();
 
     while (true) {
-        float currentTemp = temperature_get();
+        float currentTemp = temperature_get_cached();
         OperatingMode mode = web_server_get_mode();
 
         // === SHUTOFF CHECKS (all in one place) ===
         
-        // Check pump failure
-        if (pump_has_failed() && !pumpFailure) {
+        // Check pump failure (skip if safety bypassed)
+        if (pump_has_failed() && !pumpFailure && !pump_safety_get_bypass()) {
             pumpFailure = true;
-            Serial.println("[Control] Pump failure - stopping system");
+            sys_log(LOG_ERROR, "Pump failure - stopping system");
         }
 
         // Check auto-shutoff: requires periodic "ping" (target change, session start) to stay active
         // If no activity within configured time, shut off heating as a safety measure
         unsigned long lastActivity = web_server_get_last_activity();
         if (mode == MODE_ON && lastActivity > 0) {
-            if ((millis() - lastActivity) >= AUTO_SHUTOFF_MS) {
-                Serial.println("[Control] Heartbeat timeout - no activity, shutting off");
+            if ((millis() - lastActivity) >= web_server_get_auto_shutoff_ms()) {
+                sys_log(LOG_WARN, "Heartbeat timeout - shutting off");
                 web_server_set_mode(MODE_OFF);
                 mode = MODE_OFF;
             }
@@ -248,13 +294,13 @@ static void pidTask(void* parameter) {
 
         // Check thermal alarm auto-shutoff (30 min after wake time)
         if (mode == MODE_ON && thermal_alarm_should_shutoff()) {
-            Serial.println("[Control] Thermal alarm auto-shutoff");
+            sys_log(LOG_INFO, "Thermal alarm auto-shutoff");
             web_server_set_mode(MODE_OFF);
             mode = MODE_OFF;
         }
 
         // === SYSTEM OFF / ERROR STATE ===
-        if (mode == MODE_OFF || safetyTripped || pumpFailure || isnan(currentTemp)) {
+        if (mode == MODE_OFF || safetyTripped || (pumpFailure && !pump_safety_get_bypass()) || isnan(currentTemp)) {
             actuators_enable(false);
             pid_enable(false);
         } 
@@ -296,7 +342,7 @@ static void pidTask(void* parameter) {
 
 // Scheduler task
 static void schedulerTask(void* parameter) {
-    Serial.println("[SchedTask] Started");
+    sys_log(LOG_INFO, "SchedTask started");
 
     while (true) {
         // Update scheduler
@@ -316,21 +362,21 @@ static void schedulerTask(void* parameter) {
 static void checkSafety(float temp) {
     if (temp < TEMP_SAFE_MIN || temp > TEMP_SAFE_MAX) {
         if (!safetyTripped) {
-            Serial.printf("[SAFETY] Temperature out of range: %.1f°C\n", temp);
+            sys_log(LOG_ERROR, "SAFETY: temp out of range: %.1f°C", temp);
             safetyTripped = true;
             actuators_emergency_stop();
         }
     } else {
         // Allow recovery if temp is back in range
         if (safetyTripped && temp > TEMP_SAFE_MIN + 2 && temp < TEMP_SAFE_MAX - 2) {
-            Serial.println("[SAFETY] Temperature recovered");
+            sys_log(LOG_INFO, "SAFETY: temperature recovered");
             safetyTripped = false;
         }
     }
 
     // Check pump status - if pump recovers, clear failure flag
     if (pumpFailure && pump_is_running()) {
-        Serial.println("[SAFETY] Pump recovered");
+        sys_log(LOG_INFO, "SAFETY: pump recovered");
         pumpFailure = false;
         pump_clear_failure();
     }
@@ -346,28 +392,10 @@ static void controlLoop(float temp) {
     float output = pid_compute(temp);
 
     // Set peltier power
-    peltier_set_power((int16_t)output);
+    int16_t power = (int16_t)output;
+    peltier_set_power(power);
 
-    // Fan and pump should run whenever peltier is active
-    static unsigned long pumpOffTime = 0;
-
-    if (output != 0) {
-        fan_set(true);
-        pump_set(true);
-        pumpOffTime = 0;  // Reset off timer
-    } else {
-        // Keep pump running briefly for circulation
-        if (pumpOffTime == 0) {
-            pumpOffTime = millis();
-        }
-
-        // Run pump for 30 seconds after peltier stops
-        if (millis() - pumpOffTime < 30000) {
-            pump_set(true);
-            fan_set(true);
-        } else {
-            pump_set(false);
-            fan_set(false);
-        }
-    }
+    // Pump+fan always run while system is active (MODE_ON)
+    // They turn off via actuators_enable(false) when mode goes to OFF
+    pump_set(true);
 }

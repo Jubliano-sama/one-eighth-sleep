@@ -6,10 +6,11 @@
 // Thermal alarm configuration
 typedef struct {
     bool enabled;
-    uint8_t hour;           // Wake hour (0-23)
-    uint8_t minute;         // Wake minute (0-59)
-    float targetTemp;       // Temperature at wake time
-    uint8_t rampMinutes;    // How long before wake to start warming
+    uint8_t hour;             // Wake hour (0-23)
+    uint8_t minute;           // Wake minute (0-59)
+    float targetTemp;         // Temperature at wake time
+    uint8_t rampMinutes;      // How long before wake to start warming
+    uint8_t shutoffMinutes;   // How long after wake time before auto-shutoff
 } ThermalAlarmConfig;
 
 // Initialize thermal alarm
@@ -37,6 +38,9 @@ bool thermal_alarm_should_shutoff(void);
 
 // Snooze the alarm (stop warming, dismiss alarm pin)
 void thermal_alarm_snooze(void);
+
+// Update ramp and shutoff timing without resetting alarm state
+void thermal_alarm_set_timings(uint8_t rampMinutes, uint8_t shutoffMinutes);
 
 // Alarm pin configuration (buzzer/vibration at wake time)
 void thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze);

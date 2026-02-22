@@ -4,17 +4,6 @@
 #include <Arduino.h>
 #include "config.h"
 
-// Days of the week
-typedef enum {
-    DAY_SUNDAY = 0,
-    DAY_MONDAY,
-    DAY_TUESDAY,
-    DAY_WEDNESDAY,
-    DAY_THURSDAY,
-    DAY_FRIDAY,
-    DAY_SATURDAY
-} DayOfWeek;
-
 // Transition mode when changing temperature
 typedef enum {
     TRANSITION_INSTANT,     // Jump to target immediately

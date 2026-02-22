@@ -26,27 +26,27 @@ void actuators_init(void);
 
 // Master enable/disable (safety interlock)
 void actuators_enable(bool enable);
-bool actuators_is_enabled(void);
 
 // Peltier control
 // power: -255 (full cool) to +255 (full heat), 0 = off
 void peltier_set_power(int16_t power);
-PeltierMode peltier_get_mode(void);
-uint8_t peltier_get_duty(void);
 
-// Fan control (on/off)
-void fan_set(bool on);
-bool fan_is_on(void);
-
-// Pump control (on/off)
+// Fan and pump share a single GPIO - use pump_set for both
 void pump_set(bool on);
-bool pump_is_on(void);
 
 // Pump tachometer
 uint16_t pump_get_rpm(void);
 bool pump_is_running(void);  // Returns true if RPM > minimum threshold
 bool pump_has_failed(void);  // Returns true if pump failure detected
 void pump_clear_failure(void); // Clear pump failure flag
+
+// Pump safety bypass
+void pump_safety_set_bypass(bool bypass);
+bool pump_safety_get_bypass(void);
+
+// Peltier polarity swap (swap heat/cool PWM outputs)
+void peltier_set_swapped(bool swapped);
+bool peltier_get_swapped(void);
 
 // Get current state (for status reporting)
 ActuatorState actuators_get_state(void);
@@ -60,5 +60,12 @@ void status_led_toggle(void);
 
 // Call periodically to update tachometer reading
 void actuators_update_tach(void);
+
+// Call periodically to manage pump runoff after Peltier stops
+void actuators_update_runoff(void);
+
+// Configure pump/fan runoff duration after Peltier stops
+void actuators_set_runoff_ms(uint32_t ms);
+uint32_t actuators_get_runoff_ms(void);
 
 #endif // ACTUATORS_H

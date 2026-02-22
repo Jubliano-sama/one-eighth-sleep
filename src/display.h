@@ -16,10 +16,4 @@ void display_message(const char* line1, const char* line2 = nullptr);
 // Show boot screen
 void display_boot_screen(void);
 
-// Show WiFi setup screen
-void display_wifi_setup(const char* ssid, const char* ip);
-
-// Check if display is available
-bool display_is_available(void);
-
 #endif // DISPLAY_H

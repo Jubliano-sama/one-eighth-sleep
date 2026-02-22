@@ -1,8 +1,14 @@
 #include "wifi_manager.h"
 #include "config.h"
 #include "storage.h"
+#include "sys_log.h"
 #include <WiFi.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
+#include <esp_wifi.h>
+
+static DNSServer dnsServer;
+static bool dnsRunning = false;
 
 static WiFiState currentState = WIFI_STATE_DISCONNECTED;
 static char storedSSID[64] = "";
@@ -13,41 +19,54 @@ static const unsigned long RECONNECT_INTERVAL = 30000;  // 30 seconds
 
 void wifi_init(void) {
     WiFi.mode(WIFI_STA);
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);  // Max TX power
+    WiFi.setSleep(WIFI_PS_NONE);           // Disable power saving entirely
+    // Force 802.11b+g (no n) and 20MHz bandwidth for maximum range
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
     WiFi.setHostname(WIFI_HOSTNAME);
 
     // Load stored credentials
     storage_get_wifi_credentials(storedSSID, storedPassword, sizeof(storedSSID));
 
     if (strlen(storedSSID) > 0) {
-        Serial.printf("[WiFi] Found stored credentials for: %s\n", storedSSID);
+        sys_log(LOG_INFO, "WiFi: stored credentials for %s", storedSSID);
         wifi_connect_sta();
     } else {
-        Serial.println("[WiFi] No stored credentials, starting AP mode");
+        sys_log(LOG_INFO, "WiFi: no credentials, starting AP");
         wifi_start_ap();
     }
 }
 
 void wifi_loop(void) {
+    // Process captive portal DNS requests in AP mode
+    if (dnsRunning) {
+        dnsServer.processNextRequest();
+    }
+
     switch (currentState) {
         case WIFI_STATE_CONNECTING:
             if (WiFi.status() == WL_CONNECTED) {
                 currentState = WIFI_STATE_CONNECTED;
-                Serial.printf("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+                sys_log(LOG_INFO, "WiFi connected: %s", WiFi.localIP().toString().c_str());
 
-                // Start mDNS
+                // Start mDNS (fresh - was ended in wifi_connect_sta or on disconnect)
                 if (MDNS.begin(WIFI_HOSTNAME)) {
                     MDNS.addService("http", "tcp", HTTP_PORT);
-                    Serial.printf("[WiFi] mDNS started: %s.local\n", WIFI_HOSTNAME);
+                    sys_log(LOG_INFO, "mDNS started: %s.local", WIFI_HOSTNAME);
+                } else {
+                    sys_log(LOG_ERROR, "mDNS failed to start");
                 }
             } else if (millis() - connectStartTime > WIFI_CONNECT_TIMEOUT_MS) {
-                Serial.println("[WiFi] Connection timeout, switching to AP mode");
+                sys_log(LOG_WARN, "WiFi connection timeout, switching to AP");
                 wifi_start_ap();
             }
             break;
 
         case WIFI_STATE_CONNECTED:
             if (WiFi.status() != WL_CONNECTED) {
-                Serial.println("[WiFi] Connection lost");
+                sys_log(LOG_WARN, "WiFi connection lost");
+                MDNS.end();
                 currentState = WIFI_STATE_DISCONNECTED;
             }
             break;
@@ -55,7 +74,7 @@ void wifi_loop(void) {
         case WIFI_STATE_DISCONNECTED:
             if (strlen(storedSSID) > 0 &&
                 millis() - lastReconnectAttempt > RECONNECT_INTERVAL) {
-                Serial.println("[WiFi] Attempting reconnection...");
+                sys_log(LOG_INFO, "WiFi reconnecting...");
                 wifi_connect_sta();
                 lastReconnectAttempt = millis();
             }
@@ -96,24 +115,39 @@ void wifi_set_credentials(const char* ssid, const char* password) {
     // Save to NVS
     storage_set_wifi_credentials(ssid, password);
 
-    Serial.printf("[WiFi] Credentials saved for: %s\n", ssid);
-}
-
-void wifi_get_credentials(char* ssid, char* password, size_t maxLen) {
-    strncpy(ssid, storedSSID, maxLen - 1);
-    strncpy(password, storedPassword, maxLen - 1);
+    sys_log(LOG_INFO, "WiFi credentials saved for %s", ssid);
 }
 
 void wifi_start_ap(void) {
+    // Clean up mDNS before mode switch
+    MDNS.end();
+
     WiFi.disconnect();
     WiFi.mode(WIFI_AP);
 
+    // Configure AP network
+    IPAddress apIP(192, 168, 4, 1);
+    IPAddress gateway(192, 168, 4, 1);
+    IPAddress subnet(255, 255, 255, 0);
+    WiFi.softAPConfig(apIP, gateway, subnet);
+
     WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
+
+    // Max range settings for AP mode
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    WiFi.setSleep(WIFI_PS_NONE);
+    esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+
+    // Start captive portal DNS - redirect all domains to our IP
+    // This makes phones recognize the network and route traffic to us
+    dnsServer.start(53, "*", apIP);
+    dnsRunning = true;
 
     currentState = WIFI_STATE_AP_MODE;
 
-    Serial.printf("[WiFi] AP started: %s\n", WIFI_AP_SSID);
-    Serial.printf("[WiFi] AP IP: %s\n", WiFi.softAPIP().toString().c_str());
+    sys_log(LOG_INFO, "WiFi AP started: %s", WIFI_AP_SSID);
+    sys_log(LOG_INFO, "WiFi AP IP: %s", WiFi.softAPIP().toString().c_str());
 
     // Start mDNS in AP mode too
     if (MDNS.begin(WIFI_HOSTNAME)) {
@@ -123,18 +157,28 @@ void wifi_start_ap(void) {
 
 void wifi_connect_sta(void) {
     if (strlen(storedSSID) == 0) {
-        Serial.println("[WiFi] No SSID configured");
+        sys_log(LOG_WARN, "WiFi: no SSID configured");
         return;
+    }
+
+    // Clean up mDNS before mode switch
+    MDNS.end();
+
+    // Stop captive portal DNS if it was running
+    if (dnsRunning) {
+        dnsServer.stop();
+        dnsRunning = false;
     }
 
     WiFi.disconnect();
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname(WIFI_HOSTNAME);
     WiFi.begin(storedSSID, storedPassword);
 
     currentState = WIFI_STATE_CONNECTING;
     connectStartTime = millis();
 
-    Serial.printf("[WiFi] Connecting to: %s\n", storedSSID);
+    sys_log(LOG_INFO, "WiFi connecting to: %s", storedSSID);
 }
 
 void wifi_reset(void) {
@@ -143,6 +187,6 @@ void wifi_reset(void) {
 
     storage_clear_wifi_credentials();
 
-    Serial.println("[WiFi] Credentials cleared, restarting in AP mode");
+    sys_log(LOG_INFO, "WiFi credentials cleared, AP mode");
     wifi_start_ap();
 }

@@ -1,5 +1,31 @@
 #include "pid.h"
 #include "config.h"
+#include "sys_log.h"
+
+static float pidTempMin = TEMP_MIN;
+static float pidTempMax = TEMP_MAX;
+
+// Bang-bang to PID switchover threshold (°C from setpoint)
+static float switchoverThreshold = 2.5f;
+
+// Feedforward: separate gains for heating (above ambient) and cooling (below ambient)
+// Stored as output-units per °C. User sets as %/°C in UI → multiplied by 2.55
+static float ffGainHeat = 0.0f;   // Applied when setpoint > ambient
+static float ffGainCool = 0.0f;   // Applied when setpoint < ambient
+static float ambientTemp = 20.0f;
+static float bodyHeatOffset = 14.0f;  // °C added to ambient when occupied
+static bool bedOccupied = false;
+
+// Last computed term values (for diagnostics)
+static float lastFFTerm = 0.0f;
+static float lastPTerm = 0.0f;
+static float lastITerm = 0.0f;
+static float lastDTerm = 0.0f;
+static bool lastBangBang = false;
+
+// Integral clamp: max integral contribution as fraction of output range (0-1)
+// Default 0.3 = 30% of output range
+static float integralClamp = 0.3f;
 
 static PIDConfig config = {
     .kp = PID_KP,
@@ -9,12 +35,17 @@ static PIDConfig config = {
     .outputMax = PID_OUTPUT_MAX
 };
 
+// Derivative EMA filter coefficient (0-1). Lower = smoother but slower response.
+// At 1Hz sample rate, 0.05 gives ~20s effective smoothing window.
+static const float dFilterAlpha = 0.05f;
+
 static PIDState state = {
     .setpoint = TEMP_DEFAULT_TARGET,
     .input = 0.0f,
     .output = 0.0f,
     .integral = 0.0f,
-    .lastError = 0.0f,
+    .lastInput = 0.0f,
+    .dFiltered = 0.0f,
     .lastTime = 0,
     .enabled = false
 };
@@ -28,22 +59,22 @@ void pid_init(PIDConfig* cfg) {
     state.input = 0.0f;
     state.output = 0.0f;
     state.integral = 0.0f;
-    state.lastError = 0.0f;
+    state.lastInput = 0.0f;
+    state.dFiltered = 0.0f;
     state.lastTime = millis();
     state.enabled = false;
 
-    Serial.printf("[PID] Initialized: Kp=%.2f, Ki=%.2f, Kd=%.2f\n",
-                  config.kp, config.ki, config.kd);
+    sys_log(LOG_INFO, "PID init: Kp=%.2f Ki=%.2f Kd=%.2f switch=%.1f°C ffH=%.2f ffC=%.2f amb=%.1f°C iClamp=%.0f%%",
+            config.kp, config.ki, config.kd, switchoverThreshold, ffGainHeat, ffGainCool, ambientTemp, integralClamp * 100);
 }
 
 void pid_set_setpoint(float setpoint) {
     // Clamp to valid range
-    if (setpoint < TEMP_MIN) setpoint = TEMP_MIN;
-    if (setpoint > TEMP_MAX) setpoint = TEMP_MAX;
+    if (setpoint < pidTempMin) setpoint = pidTempMin;
+    if (setpoint > pidTempMax) setpoint = pidTempMax;
 
     if (setpoint != state.setpoint) {
-        Serial.printf("[PID] Setpoint changed: %.1f -> %.1f\n",
-                      state.setpoint, setpoint);
+        sys_log(LOG_INFO, "PID setpoint: %.1f -> %.1f", state.setpoint, setpoint);
         state.setpoint = setpoint;
     }
 }
@@ -56,18 +87,15 @@ void pid_enable(bool enable) {
     if (enable && !state.enabled) {
         // Enabling - reset state
         state.integral = 0.0f;
-        state.lastError = 0.0f;
+        state.lastInput = state.input;
+        state.dFiltered = 0.0f;
         state.lastTime = millis();
-        Serial.println("[PID] Enabled");
+        sys_log(LOG_INFO, "PID enabled");
     } else if (!enable && state.enabled) {
         state.output = 0.0f;
-        Serial.println("[PID] Disabled");
+        sys_log(LOG_INFO, "PID disabled");
     }
     state.enabled = enable;
-}
-
-bool pid_is_enabled(void) {
-    return state.enabled;
 }
 
 float pid_compute(float input) {
@@ -75,6 +103,27 @@ float pid_compute(float input) {
         return 0.0f;
     }
 
+    state.input = input;
+
+    float error = state.setpoint - input;
+    float absError = error < 0 ? -error : error;
+
+    // Bang-bang when far from setpoint: full power in the right direction
+    if (absError > switchoverThreshold) {
+        // Reset PID state so it starts clean when we switch over
+        state.integral = 0.0f;
+        state.dFiltered = 0.0f;
+        state.lastInput = input;
+        state.lastTime = millis();
+
+        float output = (error > 0) ? config.outputMax : config.outputMin;
+        state.output = output;
+        lastBangBang = true;
+        lastFFTerm = lastPTerm = lastITerm = lastDTerm = 0.0f;
+        return output;
+    }
+
+    // PID + feedforward control when close to setpoint
     unsigned long now = millis();
     float dt = (now - state.lastTime) / 1000.0f;  // Convert to seconds
 
@@ -83,39 +132,46 @@ float pid_compute(float input) {
         return state.output;
     }
 
-    state.input = input;
     state.lastTime = now;
 
-    // Calculate error
-    float error = state.setpoint - input;
+    // Feedforward: use effective ambient (includes body heat when occupied)
+    float effectiveAmbient = ambientTemp + (bedOccupied ? bodyHeatOffset : 0.0f);
+    float tempDiff = state.setpoint - effectiveAmbient;
+    float ffTerm = (tempDiff >= 0) ? (ffGainHeat * tempDiff) : (ffGainCool * tempDiff);
 
     // Proportional term
     float pTerm = config.kp * error;
 
-    // Integral term with anti-windup
+    // Integral with anti-windup: clamp to configured % of output range
     state.integral += error * dt;
-
-    // Anti-windup: clamp integral
-    float maxIntegral = (config.outputMax - config.outputMin) / (2.0f * config.ki);
-    if (state.integral > maxIntegral) state.integral = maxIntegral;
-    if (state.integral < -maxIntegral) state.integral = -maxIntegral;
-
+    if (config.ki > 1e-6f) {
+        float maxITerm = integralClamp * config.outputMax;
+        float maxInt = maxITerm / config.ki;
+        if (state.integral > maxInt) state.integral = maxInt;
+        if (state.integral < -maxInt) state.integral = -maxInt;
+    }
     float iTerm = config.ki * state.integral;
 
-    // Derivative term (on error, with filtering)
-    float derivative = (error - state.lastError) / dt;
-    float dTerm = config.kd * derivative;
+    // Derivative term on measurement (not error) to avoid setpoint-change kicks.
+    // Negated because rising input means we need less output.
+    // EMA low-pass filter smooths the 0.1°C quantization steps.
+    float dInput = -(input - state.lastInput) / dt;
+    state.dFiltered = dFilterAlpha * dInput + (1.0f - dFilterAlpha) * state.dFiltered;
+    float dTerm = config.kd * state.dFiltered;
 
-    state.lastError = error;
+    state.lastInput = input;
 
-    // Compute output
-    float output = pTerm + iTerm + dTerm;
-
-    // Clamp output
+    // Compute output: feedforward + PID correction
+    float output = ffTerm + pTerm + iTerm + dTerm;
     if (output > config.outputMax) output = config.outputMax;
-    if (output < config.outputMin) output = config.outputMin;
+    else if (output < config.outputMin) output = config.outputMin;
 
     state.output = output;
+    lastBangBang = false;
+    lastFFTerm = ffTerm;
+    lastPTerm = pTerm;
+    lastITerm = iTerm;
+    lastDTerm = dTerm;
 
     return output;
 }
@@ -125,10 +181,11 @@ void pid_set_gains(float kp, float ki, float kd) {
     config.ki = ki;
     config.kd = kd;
 
-    // Reset integral when gains change
+    // Reset state when gains change
     state.integral = 0.0f;
+    state.dFiltered = 0.0f;
 
-    Serial.printf("[PID] Gains updated: Kp=%.2f, Ki=%.2f, Kd=%.2f\n", kp, ki, kd);
+    sys_log(LOG_INFO, "PID gains: Kp=%.2f Ki=%.2f Kd=%.2f", kp, ki, kd);
 }
 
 void pid_get_gains(float* kp, float* ki, float* kd) {
@@ -137,11 +194,99 @@ void pid_get_gains(float* kp, float* ki, float* kd) {
     if (kd) *kd = config.kd;
 }
 
-void pid_reset_integral(void) {
-    state.integral = 0.0f;
-    Serial.println("[PID] Integral reset");
+void pid_set_switchover(float threshold) {
+    if (threshold < 0.5f) threshold = 0.5f;
+    if (threshold > 10.0f) threshold = 10.0f;
+    switchoverThreshold = threshold;
+    sys_log(LOG_INFO, "Bang-bang/PID switchover: %.1f°C", threshold);
 }
 
-PIDState pid_get_state(void) {
-    return state;
+float pid_get_switchover(void) {
+    return switchoverThreshold;
+}
+
+void pid_set_feedforward(float heatGain, float coolGain) {
+    if (heatGain < 0.0f) heatGain = 0.0f;
+    if (heatGain > 50.0f) heatGain = 50.0f;
+    if (coolGain < 0.0f) coolGain = 0.0f;
+    if (coolGain > 50.0f) coolGain = 50.0f;
+    ffGainHeat = heatGain;
+    ffGainCool = coolGain;
+    sys_log(LOG_INFO, "Feedforward: heat=%.1f%%/°C cool=%.1f%%/°C", heatGain / 2.55f, coolGain / 2.55f);
+}
+
+void pid_get_feedforward(float* heatGain, float* coolGain) {
+    if (heatGain) *heatGain = ffGainHeat;
+    if (coolGain) *coolGain = ffGainCool;
+}
+
+void pid_set_ambient(float temp) {
+    float diff = temp - ambientTemp;
+    if (diff < 0) diff = -diff;
+    if (diff < 0.05f) return;  // Suppress noise from sensor jitter
+    ambientTemp = temp;
+    sys_log(LOG_INFO, "Ambient temperature: %.1f°C", temp);
+}
+
+float pid_get_ambient(void) {
+    return ambientTemp;
+}
+
+void pid_set_body_heat(float offset) {
+    if (offset < 0.0f) offset = 0.0f;
+    if (offset > 30.0f) offset = 30.0f;
+    bodyHeatOffset = offset;
+    sys_log(LOG_INFO, "Body heat offset: %.1f°C", offset);
+}
+
+float pid_get_body_heat(void) {
+    return bodyHeatOffset;
+}
+
+void pid_set_occupied(bool occupied) {
+    if (occupied != bedOccupied) {
+        bedOccupied = occupied;
+        // Halve integral when occupancy changes — feedforward handles the bulk of the shift,
+        // but keep some integral history to avoid starting from scratch
+        state.integral *= 0.5f;
+        sys_log(LOG_INFO, "Bed %s (effective ambient: %.1f°C)",
+                occupied ? "occupied" : "unoccupied",
+                ambientTemp + (occupied ? bodyHeatOffset : 0.0f));
+    }
+}
+
+bool pid_get_occupied(void) {
+    return bedOccupied;
+}
+
+void pid_set_integral_clamp(float clamp) {
+    if (clamp < 0.05f) clamp = 0.05f;
+    if (clamp > 1.0f) clamp = 1.0f;
+    integralClamp = clamp;
+    sys_log(LOG_INFO, "Integral clamp: %.0f%%", clamp * 100);
+}
+
+float pid_get_integral_clamp(void) {
+    return integralClamp;
+}
+
+void pid_set_temp_limits(float minTemp, float maxTemp) {
+    pidTempMin = minTemp;
+    pidTempMax = maxTemp;
+    // Re-clamp current setpoint if it's now out of range
+    pid_set_setpoint(state.setpoint);
+    sys_log(LOG_INFO, "PID temp limits: %.1f - %.1f°C", minTemp, maxTemp);
+}
+
+void pid_get_temp_limits(float* minTemp, float* maxTemp) {
+    if (minTemp) *minTemp = pidTempMin;
+    if (maxTemp) *maxTemp = pidTempMax;
+}
+
+void pid_get_terms(float* ff, float* p, float* i, float* d, bool* bangBang) {
+    if (ff) *ff = lastFFTerm;
+    if (p) *p = lastPTerm;
+    if (i) *i = lastITerm;
+    if (d) *d = lastDTerm;
+    if (bangBang) *bangBang = lastBangBang;
 }

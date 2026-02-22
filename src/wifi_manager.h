@@ -28,7 +28,6 @@ int wifi_get_rssi(void);
 
 // Configure STA credentials
 void wifi_set_credentials(const char* ssid, const char* password);
-void wifi_get_credentials(char* ssid, char* password, size_t maxLen);
 
 // Force switch to AP mode
 void wifi_start_ap(void);

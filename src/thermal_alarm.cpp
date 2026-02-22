@@ -2,13 +2,15 @@
 #include "scheduler.h"
 #include "storage.h"
 #include "config.h"
+#include "sys_log.h"
 
 static ThermalAlarmConfig config = {
     .enabled = false,
     .hour = 7,
     .minute = 0,
     .targetTemp = 28.0f,
-    .rampMinutes = THERMAL_ALARM_RAMP_MINUTES
+    .rampMinutes = THERMAL_ALARM_RAMP_MINUTES,
+    .shutoffMinutes = config.shutoffMinutes
 };
 
 static bool alarmActive = false;
@@ -20,24 +22,23 @@ static unsigned long lastLogTime = 0;
 // Alarm pin (buzzer/vibration) state
 static bool alarmPinEnabled = false;
 static uint16_t alarmPinDuration = 60;   // seconds
-static uint8_t alarmPinSnooze = 5;       // minutes
 static bool alarmPinActive = false;
 static unsigned long alarmPinStartTime = 0;
 static bool alarmPinTriggeredToday = false;
+static bool loggedActivation = false;
 
 void thermal_alarm_init(void) {
     // Load from storage
     storage_get_thermal_alarm(&config.hour, &config.minute,
                               &config.targetTemp, &config.enabled);
-    config.rampMinutes = THERMAL_ALARM_RAMP_MINUTES;
+    storage_get_alarm_timings(&config.rampMinutes, &config.shutoffMinutes);
+    storage_get_alarm_pin(&alarmPinEnabled, &alarmPinDuration);
 
     // Initialize alarm pin GPIO
     pinMode(PIN_ALARM_OUT, OUTPUT);
     digitalWrite(PIN_ALARM_OUT, LOW);
 
-    Serial.printf("[ThermalAlarm] Initialized: %02d:%02d, %.1f°C, %s\n",
-                  config.hour, config.minute, config.targetTemp,
-                  config.enabled ? "enabled" : "disabled");
+    sys_log(LOG_INFO, "Thermal alarm init: %02d:%02d, %.1f°C, %s", config.hour, config.minute, config.targetTemp, config.enabled ? "enabled" : "disabled");
 }
 
 void thermal_alarm_loop(void) {
@@ -75,14 +76,13 @@ void thermal_alarm_loop(void) {
         currentTarget = config.targetTemp;
 
         // Log once when alarm activates
-        static bool loggedActivation = false;
         if (!loggedActivation) {
             loggedActivation = true;
-            Serial.printf("[ThermalAlarm] Active: step change to %.1f°C\n", currentTarget);
+            sys_log(LOG_INFO, "Thermal alarm active: step to %.1f°C", currentTarget);
         }
     }
     // Phase 2: Post-alarm active period (alarm time to 30 min after)
-    else if (minutesDiff <= 0 && minutesDiff > -THERMAL_ALARM_SHUTOFF_MINUTES) {
+    else if (minutesDiff <= 0 && minutesDiff > -config.shutoffMinutes) {
         alarmActive = true;
         shouldShutoff = false;
         currentTarget = config.targetTemp;
@@ -94,7 +94,7 @@ void thermal_alarm_loop(void) {
                 alarmPinStartTime = millis();
                 alarmPinTriggeredToday = true;
                 digitalWrite(PIN_ALARM_OUT, HIGH);
-                Serial.println("[ThermalAlarm] Alarm pin activated (wake time)");
+                sys_log(LOG_INFO, "Alarm pin activated (wake time)");
             }
         }
 
@@ -102,21 +102,20 @@ void thermal_alarm_loop(void) {
         if (alarmPinActive && (millis() - alarmPinStartTime >= alarmPinDuration * 1000UL)) {
             alarmPinActive = false;
             digitalWrite(PIN_ALARM_OUT, LOW);
-            Serial.println("[ThermalAlarm] Alarm pin deactivated (duration elapsed)");
+            sys_log(LOG_INFO, "Alarm pin deactivated");
         }
 
         // Log every 5 minutes to avoid spam
         if (millis() - lastLogTime > 300000) {
             lastLogTime = millis();
-            Serial.printf("[ThermalAlarm] Active: maintaining %.1f°C (%d min after alarm)\n",
-                          currentTarget, -minutesDiff);
+            sys_log(LOG_INFO, "Thermal alarm: %.1f°C (%d min post-alarm)", currentTarget, -minutesDiff);
         }
     }
     // Phase 3: Auto-shutoff (30+ min after alarm)
-    else if (minutesDiff <= -THERMAL_ALARM_SHUTOFF_MINUTES && minutesDiff > -60) {
+    else if (minutesDiff <= -config.shutoffMinutes && minutesDiff > -60) {
         // Signal shutoff for 30 minutes after shutoff point
         if (!shouldShutoff) {
-            Serial.println("[ThermalAlarm] Auto-shutoff triggered (30 min after alarm)");
+            sys_log(LOG_INFO, "Thermal alarm auto-shutoff");
         }
         alarmActive = false;
         shouldShutoff = true;
@@ -127,6 +126,7 @@ void thermal_alarm_loop(void) {
         alarmActive = false;
         shouldShutoff = false;
         currentTarget = NAN;
+        loggedActivation = false;
 
         // Turn off alarm pin if outside window
         if (alarmPinActive) {
@@ -148,9 +148,10 @@ void thermal_alarm_set(const ThermalAlarmConfig* cfg) {
 
     storage_set_thermal_alarm(config.hour, config.minute,
                               config.targetTemp, config.enabled);
+    storage_set_alarm_timings(config.rampMinutes, config.shutoffMinutes);
 
-    Serial.printf("[ThermalAlarm] Set: %02d:%02d, %.1f°C, ramp %d min\n",
-                  config.hour, config.minute, config.targetTemp, config.rampMinutes);
+    sys_log(LOG_INFO, "Thermal alarm set: %02d:%02d, %.1f°C, ramp %d min, shutoff %d min",
+            config.hour, config.minute, config.targetTemp, config.rampMinutes, config.shutoffMinutes);
 }
 
 void thermal_alarm_get(ThermalAlarmConfig* cfg) {
@@ -164,7 +165,7 @@ void thermal_alarm_enable(bool enable) {
     storage_set_thermal_alarm(config.hour, config.minute,
                               config.targetTemp, config.enabled);
 
-    Serial.printf("[ThermalAlarm] %s\n", enable ? "Enabled" : "Disabled");
+    sys_log(LOG_INFO, "Thermal alarm %s", enable ? "enabled" : "disabled");
 }
 
 bool thermal_alarm_is_enabled(void) {
@@ -194,16 +195,23 @@ void thermal_alarm_snooze(void) {
         digitalWrite(PIN_ALARM_OUT, LOW);
     }
 
-    Serial.println("[ThermalAlarm] Snoozed (alarm pin dismissed)");
+    sys_log(LOG_INFO, "Thermal alarm snoozed");
+}
+
+void thermal_alarm_set_timings(uint8_t rampMinutes, uint8_t shutoffMinutes) {
+    config.rampMinutes = rampMinutes;
+    config.shutoffMinutes = shutoffMinutes;
+    storage_set_alarm_timings(rampMinutes, shutoffMinutes);
+    sys_log(LOG_INFO, "Alarm timings: ramp %d min, shutoff %d min", rampMinutes, shutoffMinutes);
 }
 
 // Alarm pin configuration functions
 void thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze) {
     alarmPinEnabled = enabled;
     alarmPinDuration = duration;
-    alarmPinSnooze = snooze;
-    Serial.printf("[ThermalAlarm] Pin config: %s, %d sec, %d min snooze\n",
-                  enabled ? "enabled" : "disabled", duration, snooze);
+    (void)snooze;  // Snooze dismisses alarm entirely via thermal_alarm_snooze()
+    storage_set_alarm_pin(enabled, duration);
+    sys_log(LOG_INFO, "Alarm pin config: %s, %d sec", enabled ? "enabled" : "disabled", duration);
 }
 
 bool thermal_alarm_is_pin_active(void) {

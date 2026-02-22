@@ -5,52 +5,55 @@
 // DIY Eight Sleep - Configuration
 // ============================================================================
 
-// --- Pin Definitions (ESP32-C3) ---
+// --- Pin Definitions (ESP32 WROOM-32) ---
+// Forbidden: 6-11 (internal flash), 34-39 (input-only, no pullup)
+// Strapping pins in use: 0 (R_EN), 15 (RPWM) — firmware drives them LOW first then HIGH, safe at runtime
+// Avoid at boot: 5, 12 (strapping pins)
+// UART0: 1 (TX), 3 (RX) — left free for serial monitor
 
-// BTS7960 H-Bridge for Peltier
-#define PIN_PELTIER_RPWM    2   // Heat direction PWM
-#define PIN_PELTIER_LPWM    3   // Cool direction PWM
-#define PIN_PELTIER_R_EN    4   // Right enable
-#define PIN_PELTIER_L_EN    5   // Left enable
+// -- Peltier H-Bridge BTS7960 (actuators.cpp) --
+#define PIN_PELTIER_RPWM    15  // PWM out: heat direction
+#define PIN_PELTIER_LPWM    2   // PWM out: cool direction
+#define PIN_PELTIER_R_EN    0   // Digital out: right enable (held HIGH)
+#define PIN_PELTIER_L_EN    4   // Digital out: left enable (held HIGH)
 
-// Actuators (N-channel MOSFETs - on/off control)
-// Fan and Pump are now tied together on a single control pin
-#define PIN_COOLING_SYSTEM  7   // Controls both Fan and Pump
+// -- Cooling System (actuators.cpp) --
+#define PIN_COOLING_SYSTEM  32  // Digital out: fan + pump
+#define PIN_PUMP_TACH       34  // Interrupt in: tachometer (open collector, requires external pullup — GPIO 34 is input-only)
 
-// Sensors
-#define PIN_ONEWIRE         10  // DS18B20 data pin
-#define PIN_PUMP_TACH       9   // Pump tachometer (open collector input)
+// -- Temperature Sensor (temperature.cpp) --
+#define PIN_ONEWIRE         26  // 1-Wire: DS18B20
 
-// Status LED
-#define PIN_STATUS_LED      8
-
-// Alarm output (optional buzzer/vibration - HIGH at wake time)
-#define PIN_ALARM_OUT       21  // GPIO21 for alarm buzzer/vibration
-
-// 1.8" TFT Display (ST7735 SPI)
-#define PIN_TFT_SCLK        0   // SPI Clock
-#define PIN_TFT_MOSI        1   // SPI Data (MOSI)
-#define PIN_TFT_CS          -1  // Chip Select (Hardware tied to GND/selected)
-#define PIN_TFT_DC          20  // Data/Command
-#define PIN_TFT_RST         -1  // Reset (tied to ESP EN pin)
+// -- TFT Display (display.cpp) --
+#define PIN_TFT_SCLK        18  // SPI clock (VSPI SCLK)
+#define PIN_TFT_MOSI        23  // SPI data (VSPI MOSI)
+#define PIN_TFT_DC          21  // Digital out: data/command
+#define PIN_TFT_CS          17  // Digital out: SPI chip select
+#define PIN_TFT_RST         16  // Digital out: display reset
 #define TFT_WIDTH           160 // Landscape
 #define TFT_HEIGHT          128 // Landscape
 #define TFT_ROTATION        1   // 1 = Landscape (Standard for 160x128)
+
+// -- Alarm (thermal_alarm.cpp) --
+#define PIN_ALARM_OUT       22  // Digital out: buzzer/vibration
+
+// -- Status LED (actuators.cpp) --
+#define PIN_STATUS_LED      19  // Digital out: status indicator
 
 // --- PWM Configuration (Peltier only) ---
 #define PWM_FREQUENCY       25000   // 25kHz PWM frequency
 #define PWM_RESOLUTION      8       // 8-bit resolution (0-255)
 
-// PWM Channels (ESP32 LEDC) - only for Peltier
-#define PWM_CH_PELTIER_HEAT 0
-#define PWM_CH_PELTIER_COOL 1
+// PWM Channels (ESP32 LEDC)
+#define PWM_CH_RPWM         0   // Heat direction
+#define PWM_CH_LPWM         1   // Cool direction
 
 // --- Pump Tachometer ---
 #define TACH_PULSES_PER_REV 2       // Typical pump has 2 pulses per revolution
 #define TACH_UPDATE_INTERVAL_MS 1000 // Update RPM every second
 
 // --- Temperature Limits (Celsius) ---
-#define TEMP_MIN            10.0f   // Minimum allowed target
+#define TEMP_MIN            5.0f    // Minimum allowed target
 #define TEMP_MAX            40.0f   // Maximum allowed target
 #define TEMP_SAFE_MIN       5.0f    // Emergency shutoff if below
 #define TEMP_SAFE_MAX       45.0f   // Emergency shutoff if above
@@ -68,16 +71,10 @@
 #define PUMP_RPM_MIN        100     // Minimum RPM to consider pump running
 #define PUMP_FAIL_TIMEOUT_MS 5000   // Disable Peltier if pump fails for 5 seconds
 #define PUMP_STARTUP_GRACE_MS 2000  // Grace period for pump to start
+#define PUMP_RUNOFF_MS      30000   // Keep pump/fan running 30s after Peltier stops
 
 // --- Auto-Shutoff ---
 #define AUTO_SHUTOFF_MS     (12UL * 60 * 60 * 1000)  // 12 hours in milliseconds
-
-// --- Sleep Temperature Profile (evidence-based) ---
-// Research: Optimal sleep temp 18-20°C, body cools during sleep, warms before waking
-#define SLEEP_TEMP_INITIAL  19.0f   // Cool for sleep onset
-#define SLEEP_TEMP_DEEP     18.0f   // Coolest during deep sleep (first 3 hours)
-#define SLEEP_TEMP_MID      18.5f   // Mid-sleep temperature
-#define SLEEP_TEMP_WAKE     21.0f   // Warm up before waking
 
 // --- WiFi Configuration ---
 #define WIFI_AP_SSID        "EightSleep-Setup"
@@ -110,12 +107,11 @@
 #define TASK_STACK_SCHED    4096
 
 // --- Timing ---
-#define TEMP_READ_INTERVAL_MS   1000    // Read temperature every 1s
 #define STATUS_LED_BLINK_MS     500     // LED blink interval
 
 // --- Temperature History ---
-#define TEMP_HISTORY_SIZE       1440     // Store 12 hours at 2 samples/minute
-#define TEMP_HISTORY_INTERVAL_MS 30000  // Log every 30 seconds
+#define TEMP_HISTORY_SIZE       1080     // Store 3 hours at 6 samples/minute
+#define TEMP_HISTORY_INTERVAL_MS 10000  // Log every 10 seconds
 
 // --- Display ---
 #define DISPLAY_UPDATE_MS       1000    // Update OLED every 1 second

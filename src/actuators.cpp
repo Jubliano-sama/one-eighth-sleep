@@ -1,5 +1,6 @@
 #include "actuators.h"
 #include "config.h"
+#include "sys_log.h"
 
 static ActuatorState state = {
     .peltierMode = PELTIER_OFF,
@@ -19,6 +20,15 @@ static uint16_t currentRpm = 0;
 // Pump failure detection
 static uint32_t pumpFailStartTime = 0;
 static uint32_t pumpStartTime = 0;
+static bool pumpSafetyBypassed = false;
+
+// Peltier polarity swap (swap heat/cool direction)
+static bool peltierSwapped = false;
+
+// Pump runoff: keep pump/fan running after Peltier stops to dissipate residual heat
+static uint32_t pumpRunoffMs = PUMP_RUNOFF_MS;
+static uint32_t runoffStartTime = 0;
+static bool inRunoff = false;
 
 // Interrupt handler for tachometer
 static void IRAM_ATTR tachISR() {
@@ -26,25 +36,26 @@ static void IRAM_ATTR tachISR() {
 }
 
 void actuators_init(void) {
-    // Configure H-bridge enable pins as outputs
+    // Disable H-bridge FIRST to prevent shoot-through during PWM setup
     pinMode(PIN_PELTIER_R_EN, OUTPUT);
     pinMode(PIN_PELTIER_L_EN, OUTPUT);
     digitalWrite(PIN_PELTIER_R_EN, LOW);
     digitalWrite(PIN_PELTIER_L_EN, LOW);
 
-    // Configure PWM channels for Peltier only
-    ledcSetup(PWM_CH_PELTIER_HEAT, PWM_FREQUENCY, PWM_RESOLUTION);
-    ledcSetup(PWM_CH_PELTIER_COOL, PWM_FREQUENCY, PWM_RESOLUTION);
+    // Configure PWM channels with enables LOW (safe)
+    ledcSetup(PWM_CH_RPWM, PWM_FREQUENCY, PWM_RESOLUTION);
+    ledcAttachPin(PIN_PELTIER_RPWM, PWM_CH_RPWM);
+    ledcWrite(PWM_CH_RPWM, 0);
 
-    // Attach PWM channels to pins
-    ledcAttachPin(PIN_PELTIER_RPWM, PWM_CH_PELTIER_HEAT);
-    ledcAttachPin(PIN_PELTIER_LPWM, PWM_CH_PELTIER_COOL);
+    ledcSetup(PWM_CH_LPWM, PWM_FREQUENCY, PWM_RESOLUTION);
+    ledcAttachPin(PIN_PELTIER_LPWM, PWM_CH_LPWM);
+    ledcWrite(PWM_CH_LPWM, 0);
 
-    // Initialize PWM outputs to 0
-    ledcWrite(PWM_CH_PELTIER_HEAT, 0);
-    ledcWrite(PWM_CH_PELTIER_COOL, 0);
+    // Now safe to enable H-bridge - both PWM outputs are confirmed zero
+    digitalWrite(PIN_PELTIER_R_EN, HIGH);
+    digitalWrite(PIN_PELTIER_L_EN, HIGH);
 
-    // Configure cooling system (Fan + Pump tied together)
+    // Configure cooling system (Fan + Pump) as digital output
     pinMode(PIN_COOLING_SYSTEM, OUTPUT);
     digitalWrite(PIN_COOLING_SYSTEM, LOW);
 
@@ -58,38 +69,60 @@ void actuators_init(void) {
 
     lastTachUpdate = millis();
 
-    Serial.println("[Actuators] Initialized");
+    sys_log(LOG_INFO, "Actuators initialized");
 }
 
 void actuators_enable(bool enable) {
+    bool wasEnabled = state.enabled;
     state.enabled = enable;
 
     if (enable) {
-        // Enable H-bridge
-        digitalWrite(PIN_PELTIER_R_EN, HIGH);
-        digitalWrite(PIN_PELTIER_L_EN, HIGH);
-        Serial.println("[Actuators] Enabled");
+        // Cancel any pending runoff since we're active again
+        if (inRunoff) {
+            inRunoff = false;
+            digitalWrite(PIN_COOLING_SYSTEM, HIGH);
+        }
+        if (!wasEnabled) sys_log(LOG_INFO, "Actuators enabled");
     } else {
-        // Disable H-bridge and stop all outputs
-        digitalWrite(PIN_PELTIER_R_EN, LOW);
-        digitalWrite(PIN_PELTIER_L_EN, LOW);
-        ledcWrite(PWM_CH_PELTIER_HEAT, 0);
-        ledcWrite(PWM_CH_PELTIER_COOL, 0);
-        digitalWrite(PIN_COOLING_SYSTEM, LOW);
+        // Stop Peltier PWM immediately
+        ledcWrite(PWM_CH_RPWM, 0);
+        ledcWrite(PWM_CH_LPWM, 0);
         state.peltierMode = PELTIER_OFF;
         state.peltierDuty = 0;
-        state.fanOn = false;
-        state.pumpOn = false;
-        Serial.println("[Actuators] Disabled");
+
+        // Start pump/fan runoff if they were running (ramp down over 30s)
+        if (wasEnabled && state.pumpOn && !inRunoff) {
+            inRunoff = true;
+            runoffStartTime = millis();
+            sys_log(LOG_INFO, "Pump runoff started (30s ramp-down)");
+        } else if (!state.pumpOn) {
+            digitalWrite(PIN_COOLING_SYSTEM, LOW);
+            state.fanOn = false;
+            state.pumpOn = false;
+        }
+
+        if (wasEnabled) sys_log(LOG_INFO, "Actuators disabled");
     }
 }
 
-bool actuators_is_enabled(void) {
-    return state.enabled;
+void actuators_update_runoff(void) {
+    if (!inRunoff) return;
+
+    uint32_t elapsed = millis() - runoffStartTime;
+
+    if (elapsed >= pumpRunoffMs) {
+        inRunoff = false;
+        if (!state.enabled) {
+            digitalWrite(PIN_COOLING_SYSTEM, LOW);
+            state.fanOn = false;
+            state.pumpOn = false;
+            sys_log(LOG_INFO, "Pump runoff complete");
+        }
+    }
 }
 
 void peltier_set_power(int16_t power) {
-    if (!state.enabled || state.pumpFailed) {
+    if (!state.enabled || (state.pumpFailed && !pumpSafetyBypassed)) {
         return;
     }
 
@@ -97,43 +130,26 @@ void peltier_set_power(int16_t power) {
     if (power > 255) power = 255;
     if (power < -255) power = -255;
 
+    // Stop both PWM outputs before switching direction to avoid shoot-through
+    ledcWrite(PWM_CH_RPWM, 0);
+    ledcWrite(PWM_CH_LPWM, 0);
+
+    // Select PWM channels (swap reverses heat/cool direction)
+    uint8_t heatCh = peltierSwapped ? PWM_CH_LPWM : PWM_CH_RPWM;
+    uint8_t coolCh = peltierSwapped ? PWM_CH_RPWM : PWM_CH_LPWM;
+
     if (power > 0) {
-        // Heating mode
         state.peltierMode = PELTIER_HEATING;
         state.peltierDuty = (uint8_t)power;
-        ledcWrite(PWM_CH_PELTIER_COOL, 0);
-        ledcWrite(PWM_CH_PELTIER_HEAT, state.peltierDuty);
+        ledcWrite(heatCh, state.peltierDuty);
     } else if (power < 0) {
-        // Cooling mode
         state.peltierMode = PELTIER_COOLING;
         state.peltierDuty = (uint8_t)(-power);
-        ledcWrite(PWM_CH_PELTIER_HEAT, 0);
-        ledcWrite(PWM_CH_PELTIER_COOL, state.peltierDuty);
+        ledcWrite(coolCh, state.peltierDuty);
     } else {
-        // Off
         state.peltierMode = PELTIER_OFF;
         state.peltierDuty = 0;
-        ledcWrite(PWM_CH_PELTIER_HEAT, 0);
-        ledcWrite(PWM_CH_PELTIER_COOL, 0);
     }
-}
-
-PeltierMode peltier_get_mode(void) {
-    return state.peltierMode;
-}
-
-uint8_t peltier_get_duty(void) {
-    return state.peltierDuty;
-}
-
-// Fan and Pump are now synchronized
-void fan_set(bool on) {
-    // Forward to pump_set for unified control
-    pump_set(on);
-}
-
-bool fan_is_on(void) {
-    return state.fanOn; // Will be same as pumpOn
 }
 
 void pump_set(bool on) {
@@ -152,10 +168,6 @@ void pump_set(bool on) {
     digitalWrite(PIN_COOLING_SYSTEM, on ? HIGH : LOW);
 }
 
-bool pump_is_on(void) {
-    return state.pumpOn;
-}
-
 void actuators_update_tach(void) {
     uint32_t now = millis();
     uint32_t elapsed = now - lastTachUpdate;
@@ -172,8 +184,8 @@ void actuators_update_tach(void) {
         currentRpm = (uint16_t)((pulses * 60000UL) / (elapsed * TACH_PULSES_PER_REV));
         state.pumpRpm = currentRpm;
 
-        // Pump failure detection
-        if (state.pumpOn && !state.pumpFailed) {
+        // Pump failure detection (skip if safety bypassed)
+        if (state.pumpOn && !state.pumpFailed && !pumpSafetyBypassed) {
             // Check if past startup grace period
             bool pastGrace = (now - pumpStartTime) > PUMP_STARTUP_GRACE_MS;
 
@@ -184,9 +196,9 @@ void actuators_update_tach(void) {
                 } else if ((now - pumpFailStartTime) > PUMP_FAIL_TIMEOUT_MS) {
                     // Pump has failed - disable Peltier immediately
                     state.pumpFailed = true;
-                    Serial.println("[Actuators] PUMP FAILURE DETECTED - Disabling Peltier");
-                    ledcWrite(PWM_CH_PELTIER_HEAT, 0);
-                    ledcWrite(PWM_CH_PELTIER_COOL, 0);
+                    sys_log(LOG_ERROR, "Pump failure detected - disabling Peltier");
+                    ledcWrite(PWM_CH_RPWM, 0);
+                    ledcWrite(PWM_CH_LPWM, 0);
                     state.peltierMode = PELTIER_OFF;
                     state.peltierDuty = 0;
                 }
@@ -215,7 +227,23 @@ bool pump_has_failed(void) {
 void pump_clear_failure(void) {
     state.pumpFailed = false;
     pumpFailStartTime = 0;
-    Serial.println("[Actuators] Pump failure cleared");
+    sys_log(LOG_INFO, "Pump failure cleared");
+}
+
+void pump_safety_set_bypass(bool bypass) {
+    pumpSafetyBypassed = bypass;
+    if (bypass) {
+        // Clear any existing failure when bypassing
+        state.pumpFailed = false;
+        pumpFailStartTime = 0;
+        sys_log(LOG_INFO, "Pump safety bypassed");
+    } else {
+        sys_log(LOG_INFO, "Pump safety re-enabled");
+    }
+}
+
+bool pump_safety_get_bypass(void) {
+    return pumpSafetyBypassed;
 }
 
 ActuatorState actuators_get_state(void) {
@@ -223,20 +251,36 @@ ActuatorState actuators_get_state(void) {
 }
 
 void actuators_emergency_stop(void) {
-    Serial.println("[Actuators] EMERGENCY STOP");
+    sys_log(LOG_ERROR, "Emergency stop activated");
 
     // Immediately disable everything
-    digitalWrite(PIN_PELTIER_R_EN, LOW);
-    digitalWrite(PIN_PELTIER_L_EN, LOW);
-    ledcWrite(PWM_CH_PELTIER_HEAT, 0);
-    ledcWrite(PWM_CH_PELTIER_COOL, 0);
+    ledcWrite(PWM_CH_RPWM, 0);
+    ledcWrite(PWM_CH_LPWM, 0);
     digitalWrite(PIN_COOLING_SYSTEM, LOW);
+    inRunoff = false;
 
     state.enabled = false;
     state.peltierMode = PELTIER_OFF;
     state.peltierDuty = 0;
     state.fanOn = false;
     state.pumpOn = false;
+}
+
+void peltier_set_swapped(bool swapped) {
+    peltierSwapped = swapped;
+    sys_log(LOG_INFO, "Peltier polarity %s", swapped ? "swapped" : "normal");
+}
+
+void actuators_set_runoff_ms(uint32_t ms) {
+    pumpRunoffMs = ms;
+}
+
+uint32_t actuators_get_runoff_ms(void) {
+    return pumpRunoffMs;
+}
+
+bool peltier_get_swapped(void) {
+    return peltierSwapped;
 }
 
 void status_led_set(bool on) {

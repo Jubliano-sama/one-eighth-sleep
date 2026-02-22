@@ -1,6 +1,8 @@
 #include "custom_profile.h"
 #include "scheduler.h"
 #include "config.h"
+#include "sys_log.h"
+#include "temperature.h"
 
 // All profiles stored in memory
 static CustomProfile profiles[MAX_PROFILES];
@@ -12,6 +14,13 @@ static CustomProfile* profile = &profiles[0];
 static float currentTarget = NAN;
 static float currentProgress = -1.0f;
 static unsigned long lastLogTime = 0;
+
+// Session start time for elapsed-time profiles
+static unsigned long sleepStartMillis = 0;
+
+// Pre-warming state
+static bool preWarmEnabled = false;
+static bool preWarming = false;
 
 // Helper: convert hour:minute to minutes since midnight
 static int timeToMinutes(int hour, int minute) {
@@ -60,70 +69,48 @@ static bool isInSleepWindow(int currentMinutes, int* minutesIntoBed) {
     return false;
 }
 
-// Helper: interpolate temperature between two points
-static float interpolateTemp(float progress, uint8_t time1, float temp1, uint8_t time2, float temp2) {
-    if (time2 == time1) return temp1;  // Avoid division by zero
-
-    float t = (progress - time1) / (float)(time2 - time1);
-    return temp1 + t * (temp2 - temp1);
-}
-
-// Calculate target for hour-based mode
-static float calculateHourBasedTarget(int hour) {
+// Calculate target for elapsed-time mode (timeValue = minutes since sleep start)
+static float calculateElapsedTarget(int elapsedMinutes) {
     if (profile->pointCount == 0) return NAN;
     if (profile->pointCount == 1) return profile->points[0].targetTemp;
 
-    // Sort points by time (they should already be sorted, but be safe)
-    // Find surrounding points for current hour
+    if (elapsedMinutes < 0) elapsedMinutes = 0;
+
     int prevIdx = -1;
     int nextIdx = -1;
 
     for (uint8_t i = 0; i < profile->pointCount; i++) {
-        if (profile->points[i].timeValue <= hour) {
+        if ((int)profile->points[i].timeValue <= elapsedMinutes) {
             prevIdx = i;
         }
     }
 
     for (uint8_t i = 0; i < profile->pointCount; i++) {
-        if (profile->points[i].timeValue > hour) {
+        if ((int)profile->points[i].timeValue > elapsedMinutes) {
             nextIdx = i;
             break;
         }
     }
 
-    // Handle wrap-around (e.g., between 23:00 and 02:00)
+    // Before first point - use first point's temp
     if (prevIdx == -1) {
-        // Current hour is before first point, wrap to last point
-        prevIdx = profile->pointCount - 1;
+        return profile->points[0].targetTemp;
     }
+    // After last point - hold last point's temp
     if (nextIdx == -1) {
-        // Current hour is after last point, wrap to first point
-        nextIdx = 0;
+        return profile->points[profile->pointCount - 1].targetTemp;
     }
 
-    uint8_t prevTime = profile->points[prevIdx].timeValue;
+    int prevTime = profile->points[prevIdx].timeValue;
     float prevTemp = profile->points[prevIdx].targetTemp;
-    uint8_t nextTime = profile->points[nextIdx].timeValue;
+    int nextTime = profile->points[nextIdx].timeValue;
     float nextTemp = profile->points[nextIdx].targetTemp;
 
-    // Handle wrap-around interpolation
-    int adjustedHour = hour;
-    int adjustedNextTime = nextTime;
-
-    if (nextTime < prevTime) {
-        // Next point wraps to next day
-        adjustedNextTime += 24;
-        if (hour < prevTime) {
-            adjustedHour += 24;
-        }
-    }
-
-    // Linear interpolation
-    if (adjustedNextTime == prevTime) {
+    if (nextTime == prevTime) {
         return prevTemp;
     }
 
-    float t = (float)(adjustedHour - prevTime) / (adjustedNextTime - prevTime);
+    float t = (float)(elapsedMinutes - prevTime) / (nextTime - prevTime);
     return prevTemp + t * (nextTemp - prevTemp);
 }
 
@@ -190,17 +177,11 @@ void custom_profile_init(void) {
     if (activeProfileIndex >= MAX_PROFILES) activeProfileIndex = 0;
     profile = &profiles[activeProfileIndex];
 
-    Serial.printf("[CustomProfile] Initialized %d profiles, active=%d '%s'\n",
-                  MAX_PROFILES, activeProfileIndex, profile->name);
-    Serial.printf("[CustomProfile] Active profile: %s, mode=%s, %d points\n",
-                  profile->enabled ? "enabled" : "disabled",
-                  profile->mode == PROFILE_MODE_HOUR ? "hour" : "percent",
-                  profile->pointCount);
+    sys_log(LOG_INFO, "Custom profiles: %d loaded, active=%d '%s'", MAX_PROFILES, activeProfileIndex, profile->name);
+    sys_log(LOG_INFO, "Active profile: %s, mode=%s, %d pts", profile->enabled ? "on" : "off", profile->mode == PROFILE_MODE_ELAPSED ? "elapsed" : "pct", profile->pointCount);
 
     if (profile->mode == PROFILE_MODE_PERCENT) {
-        Serial.printf("[CustomProfile] Sleep window: %02d:%02d - %02d:%02d\n",
-                      profile->bedtimeHour, profile->bedtimeMinute,
-                      profile->wakeHour, profile->wakeMinute);
+        sys_log(LOG_INFO, "Sleep window: %02d:%02d - %02d:%02d", profile->bedtimeHour, profile->bedtimeMinute, profile->wakeHour, profile->wakeMinute);
     }
 }
 
@@ -208,45 +189,94 @@ void custom_profile_loop(void) {
     if (!profile->enabled || profile->pointCount == 0) {
         currentTarget = NAN;
         currentProgress = -1.0f;
+        preWarming = false;
         return;
     }
 
-    int hour, minute, second;
-    scheduler_get_time(&hour, &minute, &second);
-    int currentMinutes = timeToMinutes(hour, minute);
+    // Pre-warming phase: target first point's temp, wait for user to start profile
+    if (preWarming) {
+        float firstTemp = profile->points[0].targetTemp;
+        currentTarget = firstTemp;
+        currentProgress = -1.0f;  // Not in profile yet
 
-    if (profile->mode == PROFILE_MODE_HOUR) {
-        // Hour-based: always active, use current hour
-        currentTarget = calculateHourBasedTarget(hour);
-        currentProgress = hour / 24.0f;  // Just for display
-    } else {
-        // Percentage-based: only active during sleep window
-        int minutesIntoBed;
-        if (isInSleepWindow(currentMinutes, &minutesIntoBed)) {
-            int sleepDuration = getSleepDurationMinutes();
-            currentProgress = (float)minutesIntoBed / sleepDuration;
-            // Note: progress can exceed 1.0 if wake time is past the profile's last point
-            // calculatePercentBasedTarget handles this by returning the last point's temp
-            float progressPercent = currentProgress * 100.0f;
-            currentTarget = calculatePercentBasedTarget(progressPercent);
-        } else {
-            // Outside sleep window
+        // Log periodically during pre-warm
+        if (millis() - lastLogTime > 300000) {
+            lastLogTime = millis();
+            float currentTemp = temperature_get_cached();
+            sys_log(LOG_INFO, "Pre-warming: current=%.1f°C, target=%.1f°C", currentTemp, firstTemp);
+        }
+        return;
+    }
+
+    if (profile->mode == PROFILE_MODE_ELAPSED) {
+        // Elapsed-time: active only after session started
+        if (sleepStartMillis == 0) {
             currentTarget = NAN;
             currentProgress = -1.0f;
+            return;
         }
+
+        int elapsedMinutes = (millis() - sleepStartMillis) / 60000;
+        currentTarget = calculateElapsedTarget(elapsedMinutes);
+
+        // Progress based on last point's time value
+        uint16_t lastTime = profile->points[profile->pointCount - 1].timeValue;
+        currentProgress = lastTime > 0 ? (float)elapsedMinutes / lastTime : 1.0f;
+    } else {
+        // Percentage-based: uses session start time like elapsed mode
+        if (sleepStartMillis == 0) {
+            currentTarget = NAN;
+            currentProgress = -1.0f;
+            return;
+        }
+
+        int sleepDuration = getSleepDurationMinutes();
+        int minutesIntoBed = (millis() - sleepStartMillis) / 60000;
+        currentProgress = (float)minutesIntoBed / sleepDuration;
+        // Progress can exceed 1.0 past the sleep window
+        // calculatePercentBasedTarget holds last point's temp indefinitely
+        float progressPercent = currentProgress * 100.0f;
+        currentTarget = calculatePercentBasedTarget(progressPercent);
     }
 
     // Log periodically (every 5 minutes) when active
     if (!isnan(currentTarget) && millis() - lastLogTime > 300000) {
         lastLogTime = millis();
         if (profile->mode == PROFILE_MODE_PERCENT) {
-            Serial.printf("[CustomProfile] Progress: %.1f%%, target: %.1f°C\n",
-                          currentProgress * 100, currentTarget);
+            sys_log(LOG_INFO, "Profile progress: %.1f%%, target: %.1f°C", currentProgress * 100, currentTarget);
         } else {
-            Serial.printf("[CustomProfile] Hour %d, target: %.1f°C\n",
-                          hour, currentTarget);
+            int elapsedMin = (millis() - sleepStartMillis) / 60000;
+            sys_log(LOG_INFO, "Profile elapsed %dh%02dm, target: %.1f°C", elapsedMin / 60, elapsedMin % 60, currentTarget);
         }
     }
+}
+
+void custom_profile_start_session(bool preWarm) {
+    preWarmEnabled = preWarm;
+    if (preWarm && profile->enabled && profile->pointCount > 0) {
+        // Start in pre-warm phase: target first point, don't start elapsed timer yet
+        preWarming = true;
+        sleepStartMillis = 0;
+        sys_log(LOG_INFO, "Pre-warming to %.1f°C for profile '%s'", profile->points[0].targetTemp, profile->name);
+    } else {
+        // No pre-warm: start profile immediately
+        preWarming = false;
+        sleepStartMillis = millis();
+        sys_log(LOG_INFO, "Sleep session started for profile '%s'", profile->name);
+    }
+}
+
+void custom_profile_end_prewarm(void) {
+    if (!preWarming) return;
+    // Set start time BEFORE clearing preWarming flag to avoid race with
+    // custom_profile_loop() which checks sleepStartMillis == 0 when !preWarming
+    sleepStartMillis = millis();
+    preWarming = false;
+    sys_log(LOG_INFO, "Pre-warm ended by user, profile started for '%s'", profile->name);
+}
+
+bool custom_profile_is_prewarming(void) {
+    return preWarming;
 }
 
 void custom_profile_set(const CustomProfile* cfg, uint8_t index) {
@@ -255,11 +285,7 @@ void custom_profile_set(const CustomProfile* cfg, uint8_t index) {
     profiles[index] = *cfg;
     storage_set_custom_profile(cfg, index);
 
-    Serial.printf("[CustomProfile] Set profile %d '%s': %s, mode=%s, %d points\n",
-                  index, cfg->name,
-                  cfg->enabled ? "enabled" : "disabled",
-                  cfg->mode == PROFILE_MODE_HOUR ? "hour" : "percent",
-                  cfg->pointCount);
+    sys_log(LOG_INFO, "Profile %d '%s' set: %s, mode=%s, %d pts", index, cfg->name, cfg->enabled ? "on" : "off", cfg->mode == PROFILE_MODE_ELAPSED ? "elapsed" : "pct", cfg->pointCount);
 
     // Update active profile pointer if this is the active one
     if (index == activeProfileIndex) {
@@ -278,22 +304,15 @@ void custom_profile_set_active(uint8_t index) {
     profile = &profiles[index];
     storage_set_active_profile_index(index);
 
-    Serial.printf("[CustomProfile] Switched to profile %d '%s'\n",
-                  index, profile->name);
+    sys_log(LOG_INFO, "Switched to profile %d '%s'", index, profile->name);
 }
 
 uint8_t custom_profile_get_active(void) {
     return activeProfileIndex;
 }
 
-void custom_profile_get_all(CustomProfile* outProfiles) {
-    for (uint8_t i = 0; i < MAX_PROFILES; i++) {
-        outProfiles[i] = profiles[i];
-    }
-}
-
 bool custom_profile_is_active(void) {
-    return profile->enabled && !isnan(currentTarget);
+    return profile->enabled && (preWarming || !isnan(currentTarget));
 }
 
 float custom_profile_get_target(void) {

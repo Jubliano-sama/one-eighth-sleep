@@ -18,7 +18,8 @@ typedef struct {
     float input;        // Current measured value
     float output;       // Computed output
     float integral;     // Integral accumulator
-    float lastError;    // Previous error (for derivative)
+    float lastInput;    // Previous measurement (for derivative-on-measurement)
+    float dFiltered;    // Low-pass filtered derivative
     unsigned long lastTime; // Last computation time
     bool enabled;       // Controller enabled
 } PIDState;
@@ -32,9 +33,10 @@ float pid_get_setpoint(void);
 
 // Enable/disable the controller
 void pid_enable(bool enable);
-bool pid_is_enabled(void);
 
 // Compute PID output
+// Uses bang-bang at full power when far from setpoint,
+// switches to PID+feedforward when within the switchover threshold.
 // input: current measured value
 // Returns: control output (-255 to +255 for peltier)
 float pid_compute(float input);
@@ -43,10 +45,37 @@ float pid_compute(float input);
 void pid_set_gains(float kp, float ki, float kd);
 void pid_get_gains(float* kp, float* ki, float* kd);
 
-// Reset integral accumulator (anti-windup)
-void pid_reset_integral(void);
+// Target temperature limits (clamped in pid_set_setpoint)
+void pid_set_temp_limits(float minTemp, float maxTemp);
+void pid_get_temp_limits(float* minTemp, float* maxTemp);
 
-// Get current state (for debugging/display)
-PIDState pid_get_state(void);
+// Bang-bang to PID switchover threshold (°C from setpoint)
+void pid_set_switchover(float threshold);
+float pid_get_switchover(void);
+
+// Feedforward: separate gains for heating (above ambient) and cooling (below ambient).
+// Gains are in output-units per °C. User sets as %/°C in UI → multiplied by 2.55.
+void pid_set_feedforward(float heatGain, float coolGain);
+void pid_get_feedforward(float* heatGain, float* coolGain);
+
+// Ambient temperature (°C) used by feedforward calculation
+void pid_set_ambient(float temp);
+float pid_get_ambient(void);
+
+// Body heat offset (°C) added to ambient when bed is occupied
+void pid_set_body_heat(float offset);
+float pid_get_body_heat(void);
+
+// Set occupied state: when true, effective ambient = ambient + bodyHeat
+void pid_set_occupied(bool occupied);
+bool pid_get_occupied(void);
+
+// Integral clamp: max integral contribution as fraction of output range (0-1)
+void pid_set_integral_clamp(float clamp);
+float pid_get_integral_clamp(void);
+
+// Get last computed PID term values (for diagnostics display)
+// All values in output units (-255 to +255). bangBang = true when in bang-bang mode.
+void pid_get_terms(float* ff, float* p, float* i, float* d, bool* bangBang);
 
 #endif // PID_H
