@@ -98,6 +98,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .toggle-slider:before { position: absolute; content: ""; height: 20px; width: 20px; left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: 0.3s; }
         .toggle input:checked + .toggle-slider { background: #f5a623; }
         .toggle input:checked + .toggle-slider:before { transform: translateX(24px); }
+        .inbed-toggle { display: none; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; width: 100%; }
+        .inbed-toggle .toggle { width: 56px; height: 30px; flex-shrink: 0; }
+        .inbed-toggle .toggle-slider:before { height: 24px; width: 24px; }
+        .inbed-toggle .toggle input:checked + .toggle-slider:before { transform: translateX(26px); }
+        .inbed-toggle-label { color: #a89080; font-size: 14px; user-select: none; }
+        .inbed-toggle.on .inbed-toggle-label { color: #f5a623; }
         .profile-btn { flex: 1; padding: 12px 8px; border: 2px solid #3d2c1f; border-radius: 8px; background: transparent; color: #a89080; cursor: pointer; font-size: 12px; transition: all 0.3s; }
         .profile-btn.active { border-color: #f5a623; color: #f5a623; }
         .profile-btn:hover { border-color: #f5a623; }
@@ -219,7 +225,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <span class="status-value" id="sessionAutoOff">--</span>
             </div>
             <button class="btn" id="startProfileBtn" style="display:none;width:100%;margin-top:12px" onclick="endPreWarm()">I'm in Bed — Start Profile</button>
-            <button class="btn" id="inBedToggle" style="display:none;width:100%;margin-top:12px" onclick="toggleInBed()">I'm in Bed</button>
+            <div class="inbed-toggle" id="inBedToggle"><label class="toggle"><input type="checkbox" id="inBedCheck" onchange="toggleInBed()"><span class="toggle-slider"></span></label><span class="inbed-toggle-label">In Bed</span></div>
             <a class="edit-profile-link" onclick="openProfileEditorModal()">Edit custom profile...</a>
         </div>
 
@@ -671,21 +677,22 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     // Profile type
                     const profileEl = document.getElementById('sessionProfile');
                     const startBtn = document.getElementById('startProfileBtn');
-                    const inBedBtn = document.getElementById('inBedToggle');
+                    const inBedDiv = document.getElementById('inBedToggle');
+                    const inBedCheck = document.getElementById('inBedCheck');
                     if (data.profile && data.profile.preWarming) {
                         profileEl.textContent = 'Pre-warming bed...';
                         startBtn.style.display = 'block';
-                        inBedBtn.style.display = 'none';
+                        inBedDiv.style.display = 'none';
                     } else if (data.profile && data.profile.active) {
                         profileEl.textContent = data.profile.name || (data.profile.mode === 0 ? 'Elapsed Profile' : 'Percentage Profile');
                         startBtn.style.display = 'none';
-                        inBedBtn.style.display = 'none';
+                        inBedDiv.style.display = 'none';
                     } else {
                         profileEl.textContent = 'Steady ' + data.target.toFixed(1) + '°C';
                         startBtn.style.display = 'none';
-                        inBedBtn.style.display = 'block';
-                        inBedBtn.textContent = data.occupied ? 'In Bed ✓' : 'I\'m in Bed';
-                        inBedBtn.classList.toggle('active', data.occupied);
+                        inBedDiv.style.display = 'flex';
+                        inBedCheck.checked = data.occupied;
+                        inBedDiv.classList.toggle('on', data.occupied);
                     }
 
                     // Current target
@@ -857,10 +864,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function toggleInBed() {
+            const checked = document.getElementById('inBedCheck').checked;
+            document.getElementById('inBedToggle').classList.toggle('on', checked);
             await apiFetch(API + '/api/occupied', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: '{}'
+                body: JSON.stringify({ occupied: checked })
             });
             fetchStatus();
         }
@@ -2514,8 +2523,13 @@ static void setupRoutes(void) {
 
     // API: Toggle bed occupied state (for steady-temp mode)
     server.on("/api/occupied", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, [](AsyncWebServerRequest* request, uint8_t*, size_t, size_t, size_t) {
-            pid_set_occupied(!pid_get_occupied());
+        NULL, [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t, size_t) {
+            StaticJsonDocument<64> doc;
+            if (len > 0 && deserializeJson(doc, data, len) == DeserializationError::Ok && doc["occupied"].is<bool>()) {
+                pid_set_occupied(doc["occupied"].as<bool>());
+            } else {
+                pid_set_occupied(!pid_get_occupied());
+            }
             request->send(200, "application/json", "{\"success\":true}");
         });
 

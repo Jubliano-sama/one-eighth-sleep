@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Eight Sleep TFT Display Mockup</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a2e;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: system-ui, sans-serif;
+    color: #aaa;
+  }
+  h2 { margin-bottom: 12px; font-weight: 400; letter-spacing: 2px; font-size: 14px; text-transform: uppercase; }
+  .controls {
+    display: flex; gap: 12px; margin-bottom: 24px;
+  }
+  .controls button {
+    background: #2a2a4a; color: #ccc; border: 1px solid #444; padding: 6px 16px;
+    border-radius: 4px; cursor: pointer; font-size: 13px;
+  }
+  .controls button.active { border-color: #07ff; color: #07ff; }
+  .controls button:hover { background: #3a3a5a; }
+  .display-frame {
+    background: #111;
+    border-radius: 8px;
+    padding: 20px;
+    box-shadow: 0 0 40px rgba(0,255,255,0.05), inset 0 0 20px rgba(0,0,0,0.5);
+  }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    border: 1px solid #222;
+  }
+  .label { margin-top: 16px; font-size: 11px; letter-spacing: 1px; opacity: 0.5; }
+</style>
+</head>
+<body>
+
+<h2>Eight Sleep &mdash; TFT Display Mockup (160&times;128 @ 4x)</h2>
+
+<div class="controls">
+  <button onclick="setMode('off')">OFF</button>
+  <button onclick="setMode('idle')">IDLE</button>
+  <button onclick="setMode('heat')" class="active">HEAT</button>
+  <button onclick="setMode('cool')">COOL</button>
+  <button onclick="toggleAlarm()">Toggle Alarm</button>
+</div>
+
+<div class="display-frame">
+  <canvas id="tft" width="640" height="512"></canvas>
+</div>
+<div class="label">160 &times; 128 &bull; ST7735 &bull; 4x Preview</div>
+
+<script>
+const W = 160, H = 128, SCALE = 4;
+const canvas = document.getElementById('tft');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+// --- State ---
+let mode = 'heat'; // off, idle, heat, cool
+let alarm = false;
+let currentTemp = 23.4;
+let targetTemp = 25;
+let power = 6; // 0-10
+let hour = 23, minute = 42;
+let wifi = true;
+
+// --- Pixel-accurate drawing helpers ---
+function px(x, y, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x * SCALE, y * SCALE, SCALE, SCALE);
+}
+function fillRect(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x * SCALE, y * SCALE, w * SCALE, h * SCALE);
+}
+function hline(x, y, w, color) { fillRect(x, y, w, 1, color); }
+function vline(x, y, h, color) { fillRect(x, y, 1, h, color); }
+function drawRect(x, y, w, h, color) {
+  hline(x, y, w, color); hline(x, y+h-1, w, color);
+  vline(x, y, h, color); vline(x+w-1, y, h, color);
+}
+function drawCircle(cx, cy, r, color) {
+  // Midpoint circle (matches Adafruit GFX)
+  let x = r, y = 0, d = 1 - r;
+  while (x >= y) {
+    px(cx+x, cy+y, color); px(cx+y, cy+x, color);
+    px(cx-y, cy+x, color); px(cx-x, cy+y, color);
+    px(cx-x, cy-y, color); px(cx-y, cy-x, color);
+    px(cx+y, cy-x, color); px(cx+x, cy-y, color);
+    y++;
+    if (d <= 0) { d += 2*y+1; }
+    else { x--; d += 2*(y-x)+1; }
+  }
+}
+function fillCircle(cx, cy, r, color) {
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      if (dx*dx + dy*dy <= r*r) px(cx+dx, cy+dy, color);
+    }
+  }
+}
+
+// 5x7 bitmap font (Adafruit GFX default) - essential chars
+const FONT = {};
+const F = (c, ...rows) => { FONT[c] = rows; };
+// Digits
+F('0', 0x7C,0xA2,0x92,0x8A,0x7C);
+F('1', 0x00,0x84,0xFE,0x80,0x00);
+F('2', 0xC4,0xA2,0x92,0x92,0x8C);
+F('3', 0x44,0x82,0x92,0x92,0x6C);
+F('4', 0x30,0x28,0x24,0xFE,0x20);
+F('5', 0x4E,0x8A,0x8A,0x8A,0x72);
+F('6', 0x78,0x94,0x92,0x92,0x60);
+F('7', 0x02,0xE2,0x12,0x0A,0x06);
+F('8', 0x6C,0x92,0x92,0x92,0x6C);
+F('9', 0x0C,0x92,0x92,0x52,0x3C);
+// Letters
+F('A', 0xFC,0x12,0x12,0x12,0xFC);
+F('B', 0xFE,0x92,0x92,0x92,0x6C);
+F('C', 0x7C,0x82,0x82,0x82,0x44);
+F('D', 0xFE,0x82,0x82,0x82,0x7C);
+F('E', 0xFE,0x92,0x92,0x92,0x82);
+F('F', 0xFE,0x12,0x12,0x12,0x02);
+F('G', 0x7C,0x82,0x92,0x92,0xF4);
+F('H', 0xFE,0x10,0x10,0x10,0xFE);
+F('I', 0x00,0x82,0xFE,0x82,0x00);
+F('K', 0xFE,0x10,0x28,0x44,0x82);
+F('L', 0xFE,0x80,0x80,0x80,0x80);
+F('M', 0xFE,0x04,0x18,0x04,0xFE);
+F('N', 0xFE,0x04,0x08,0x10,0xFE);
+F('O', 0x7C,0x82,0x82,0x82,0x7C);
+F('P', 0xFE,0x12,0x12,0x12,0x0C);
+F('R', 0xFE,0x12,0x32,0x52,0x8C);
+F('S', 0x4C,0x92,0x92,0x92,0x64);
+F('T', 0x02,0x02,0xFE,0x02,0x02);
+F('U', 0x7E,0x80,0x80,0x80,0x7E);
+F('V', 0x3E,0x40,0x80,0x40,0x3E);
+F('W', 0x7E,0x80,0x70,0x80,0x7E);
+F('X', 0xC6,0x28,0x10,0x28,0xC6);
+F('Y', 0x06,0x08,0xF0,0x08,0x06);
+F('Z', 0xC2,0xA2,0x92,0x8A,0x86);
+F(':', 0x00,0x28,0x00,0x00,0x00);
+F('.', 0x00,0xC0,0xC0,0x00,0x00);
+F('-', 0x10,0x10,0x10,0x10,0x10);
+F('!', 0x00,0x00,0xBE,0x00,0x00);
+F(' ', 0x00,0x00,0x00,0x00,0x00);
+F('/', 0xC0,0x20,0x10,0x08,0x06);
+
+function drawChar(x, y, ch, color, size) {
+  const glyph = FONT[ch];
+  if (!glyph) return;
+  for (let col = 0; col < 5; col++) {
+    let bits = glyph[col];
+    for (let row = 0; row < 8; row++) {
+      if (bits & (1 << row)) {
+        fillRect(x + col*size, y + row*size, size, size, color);
+      }
+    }
+  }
+}
+function drawText(x, y, str, color, size) {
+  for (let i = 0; i < str.length; i++) {
+    drawChar(x + i * 6 * size, y, str[i].toUpperCase(), color, size);
+    // Adafruit GFX: 6px wide per char at size 1 (5px glyph + 1px gap)
+  }
+}
+
+// --- Theme colors ---
+function getTheme() {
+  if (mode === 'heat') return { primary: '#FDA520', secondary: '#6A3800', grid: '#1A0E00' };
+  if (mode === 'cool') return { primary: '#00FFFF', secondary: '#005E5E', grid: '#001414' };
+  return { primary: '#808080', secondary: '#202020', grid: null };
+}
+
+// --- Corners ---
+function drawCorners(color) {
+  const s = 6;
+  hline(0, 0, s, color); vline(0, 0, s, color);
+  hline(W-s, 0, s, color); vline(W-1, 0, s, color);
+  hline(0, H-1, s, color); vline(0, H-s, s, color);
+  hline(W-s, H-1, s, color); vline(W-1, H-s, s, color);
+}
+
+// --- Segmented bar ---
+function drawSegBar(x, y, total, active, color, dim) {
+  for (let i = 0; i < total; i++) {
+    fillRect(x + i*7, y, 5, 3, i < active ? color : dim);
+  }
+}
+
+// --- Arc drawing (quarter arcs for a HUD feel) ---
+function drawArc(cx, cy, r, startAngle, endAngle, color) {
+  const steps = 120;
+  for (let i = 0; i <= steps; i++) {
+    const a = startAngle + (endAngle - startAngle) * i / steps;
+    const px_ = Math.round(cx + r * Math.cos(a));
+    const py_ = Math.round(cy + r * Math.sin(a));
+    px(px_, py_, color);
+  }
+}
+
+// --- Tick marks around arc ---
+function drawTicks(cx, cy, r1, r2, startAngle, endAngle, count, color) {
+  for (let i = 0; i <= count; i++) {
+    const a = startAngle + (endAngle - startAngle) * i / count;
+    const x1 = Math.round(cx + r1 * Math.cos(a));
+    const y1 = Math.round(cy + r1 * Math.sin(a));
+    const x2 = Math.round(cx + r2 * Math.cos(a));
+    const y2 = Math.round(cy + r2 * Math.sin(a));
+    // Bresenham-ish
+    px(x1, y1, color);
+    px(x2, y2, color);
+  }
+}
+
+// --- Main Render ---
+function render() {
+  const t = getTheme();
+  const isIdle = mode === 'off' || mode === 'idle';
+
+  // Background
+  fillRect(0, 0, W, H, '#000000');
+
+  // Subtle grid when active
+  if (!isIdle) {
+    for (let x = 0; x < W; x += 16) vline(x, 0, H, t.grid);
+    for (let y = 0; y < H; y += 16) hline(0, y, W, t.grid);
+  }
+
+  // Corner brackets
+  drawCorners(t.primary);
+
+  // === TOP BAR ===
+  // Thin separator line
+  hline(0, 20, W, t.secondary);
+
+  // Time - left aligned
+  const timeStr = String(hour).padStart(2,'0') + ':' + String(minute).padStart(2,'0');
+  drawText(4, 6, timeStr, t.primary, 2);
+
+  // Alarm icon
+  if (alarm) {
+    fillCircle(76, 11, 3, '#FF0000');
+    drawText(82, 8, 'ALM', '#FF0000', 1);
+  }
+
+  // WiFi indicator - top right
+  if (wifi) {
+    // Simple signal bars
+    for (let i = 0; i < 4; i++) {
+      const bh = 2 + i * 2;
+      fillRect(W - 20 + i*4, 14 - bh, 2, bh, t.primary);
+    }
+  } else {
+    drawText(W - 14, 8, '!!', '#FF0000', 1);
+  }
+
+  // === CENTER: Temperature HUD ===
+  const cx = 52, cy = 68;
+
+  // Outer arc - sweeping gauge
+  const arcStart = Math.PI * 0.75;
+  const arcEnd = Math.PI * 2.25;
+  drawArc(cx, cy, 40, arcStart, arcEnd, t.secondary);
+  drawArc(cx, cy, 39, arcStart, arcEnd, t.secondary);
+
+  // Inner arc
+  drawArc(cx, cy, 33, arcStart, arcEnd, t.secondary);
+
+  // Tick marks between arcs
+  drawTicks(cx, cy, 34, 38, arcStart, arcEnd, 20, t.secondary);
+
+  // Active portion of arc (based on power level)
+  if (!isIdle && power > 0) {
+    const activeEnd = arcStart + (arcEnd - arcStart) * (power / 10);
+    drawArc(cx, cy, 40, arcStart, activeEnd, t.primary);
+    drawArc(cx, cy, 39, arcStart, activeEnd, t.primary);
+    // Bright ticks in active zone
+    const activeTicks = Math.round(20 * power / 10);
+    drawTicks(cx, cy, 34, 38, arcStart, arcStart + (arcEnd - arcStart) * power / 10, activeTicks, t.primary);
+  }
+
+  // Small label above temp
+  drawText(cx - 18, cy - 22, 'CURRENT', isIdle ? t.secondary : t.primary, 1);
+
+  // Big temperature value
+  const tempStr = currentTemp.toFixed(1);
+  // Size 3 text: 18px wide per char
+  const tempWidth = tempStr.length * 18;
+  drawText(cx - Math.floor(tempWidth/2), cy - 12, tempStr, t.primary, 3);
+
+  // Degree symbol + C below
+  drawText(cx - 3, cy + 14, 'C', t.secondary, 1);
+
+  // === RIGHT PANEL: Target + Mode ===
+  const rx = 112;
+
+  // Target box
+  drawRect(rx, 26, 46, 40, t.primary);
+  hline(rx, 46, 46, t.primary);
+  drawText(rx + 6, 31, 'TARGET', t.primary, 1);
+
+  // Target value
+  const tgtStr = String(Math.round(targetTemp));
+  drawText(rx + 10, 52, tgtStr, '#FFFFFF', 2);
+
+  // Mode indicator
+  drawText(rx + 2, 74, 'MODE', t.secondary, 1);
+
+  let modeStr = 'OFF';
+  let modeColor = t.primary;
+  if (mode === 'heat') { modeStr = 'HEAT'; modeColor = '#FDA520'; }
+  else if (mode === 'cool') { modeStr = 'COOL'; modeColor = '#00FFFF'; }
+  else if (mode === 'idle') { modeStr = 'IDLE'; modeColor = '#808080'; }
+
+  drawText(rx + 2, 84, modeStr, modeColor, 1);
+
+  // === BOTTOM BAR ===
+  hline(0, H - 18, W, t.secondary);
+
+  // Power bar
+  drawText(4, H - 13, 'PWR', t.secondary, 1);
+  drawSegBar(26, H - 12, 12, power, t.primary, t.secondary);
+
+  // Pump status
+  const pumpOn = !isIdle;
+  drawText(W - 36, H - 13, 'PUMP', t.secondary, 1);
+  fillRect(W - 6, H - 13, 4, 5, pumpOn ? '#00FF66' : '#330000');
+}
+
+function setMode(m) {
+  mode = m;
+  power = m === 'heat' ? 6 : m === 'cool' ? 4 : 0;
+  document.querySelectorAll('.controls button').forEach(b => b.classList.remove('active'));
+  event.target.classList.add('active');
+  render();
+}
+function toggleAlarm() { alarm = !alarm; render(); }
+
+// Animate time
+setInterval(() => {
+  minute++;
+  if (minute >= 60) { minute = 0; hour = (hour + 1) % 24; }
+  // Slight temp fluctuation
+  currentTemp += (Math.random() - 0.5) * 0.1;
+  currentTemp = Math.round(currentTemp * 10) / 10;
+  render();
+}, 2000);
+
+render();
+</script>
+</body>
+</html>
