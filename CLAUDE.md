@@ -100,11 +100,4 @@ Uses mathieucarbou's maintained forks for ESPAsyncWebServer and AsyncTCP (avoids
 
 ### preview.html
 
-**IMPORTANT**: The `preview.html` file in the project root must always mirror the embedded web UI in `web_server.cpp`, both visually and functionally. It provides a simulation environment for testing the UI without hardware.
-
-When making changes to the web UI:
-1. Update the embedded HTML/CSS/JS in `web_server.cpp`
-2. Mirror all changes to `preview.html`
-3. Simulation logic in preview.html should replicate device behavior (PID control, thermal alarm, auto-shutoff, etc.)
-
-Open preview.html directly in a browser to test - 1 second = 1 simulated minute.
+**DO NOT update `preview.html`**. Only update the embedded web UI in `web_server.cpp`.

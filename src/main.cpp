@@ -12,6 +12,7 @@
 #include "storage.h"
 #include "display.h"
 #include "temp_history.h"
+#include "ff_scan.h"
 
 // Operating modes (must match web_server.cpp)
 typedef enum {
@@ -52,13 +53,19 @@ void setup() {
     // Initialize storage first (loads saved settings)
     storage_init();
 
+    // Initialize FF scan (load saved curve)
+    ff_scan_init();
+
     // Initialize display
     if (display_init()) {
         display_boot_screen();
     }
 
-    // Initialize temperature history
+    // Initialize temperature history (also mounts SPIFFS)
     temp_history_init();
+
+    // Load persistent logs now that SPIFFS is available
+    sys_log_load_persistent();
 
     // Initialize actuators (PWM, GPIO)
     actuators_init();
@@ -122,7 +129,10 @@ void setup() {
     web_server_start();
 
     // Create FreeRTOS tasks
-    // Pin all control tasks to Core 0; Arduino loop() runs on Core 1
+    // Core 0: WiFi stack, AsyncTCP (priority 10), networking
+    // Core 1: Control tasks + Arduino loop() — isolated from network activity
+    // This prevents heavy web traffic (e.g., serving the UI page) from starving
+    // control tasks and triggering a task watchdog reset.
     xTaskCreatePinnedToCore(
         tempTask,
         "TempTask",
@@ -130,7 +140,7 @@ void setup() {
         NULL,
         TASK_PRIORITY_TEMP,
         &tempTaskHandle,
-        0  // Core 0
+        1  // Core 1 — isolated from WiFi/network
     );
 
     xTaskCreatePinnedToCore(
@@ -140,7 +150,7 @@ void setup() {
         NULL,
         TASK_PRIORITY_PID,
         &pidTaskHandle,
-        0  // Core 0
+        1  // Core 1 — isolated from WiFi/network
     );
 
     xTaskCreatePinnedToCore(
@@ -150,7 +160,7 @@ void setup() {
         NULL,
         TASK_PRIORITY_SCHED,
         &schedulerTaskHandle,
-        0  // Core 0
+        1  // Core 1 — isolated from WiFi/network
     );
 
     sys_log(LOG_INFO, "System initialized");
@@ -223,6 +233,8 @@ static void tempTask(void* parameter) {
     sys_log(LOG_INFO, "TempTask started");
 
     static unsigned long lastHistoryLog = 0;
+    static unsigned long lastAmbientLog = 0;
+    static unsigned long lastHistorySave = 0;
 
     while (true) {
         // Request async temperature reading (broadcast to all sensors)
@@ -254,8 +266,24 @@ static void tempTask(void* parameter) {
                 lastHistoryLog = millis();
                 ActuatorState state = actuators_get_state();
                 temp_history_add(temp, pid_get_setpoint(),
-                                 state.peltierDuty, (uint8_t)state.peltierMode);
+                                 state.peltierDuty, (uint8_t)state.peltierMode,
+                                 pid_get_occupied() ? 1 : 0,
+                                 temperature_get_ambient());
             }
+        }
+
+        // Log ambient temperature every minute
+        if (millis() - lastAmbientLog >= AMBIENT_HISTORY_INTERVAL_MS) {
+            lastAmbientLog = millis();
+            if (!isnan(ambientReading)) {
+                ambient_history_add(ambientReading);
+            }
+        }
+
+        // Persist history to flash periodically
+        if (millis() - lastHistorySave >= TEMP_HISTORY_SAVE_INTERVAL_MS) {
+            lastHistorySave = millis();
+            temp_history_save();
         }
 
         // Total cycle time ~1 second
@@ -287,6 +315,7 @@ static void pidTask(void* parameter) {
         if (mode == MODE_ON && lastActivity > 0) {
             if ((millis() - lastActivity) >= web_server_get_auto_shutoff_ms()) {
                 sys_log(LOG_WARN, "Heartbeat timeout - shutting off");
+                session_save();
                 web_server_set_mode(MODE_OFF);
                 mode = MODE_OFF;
             }
@@ -295,6 +324,7 @@ static void pidTask(void* parameter) {
         // Check thermal alarm auto-shutoff (30 min after wake time)
         if (mode == MODE_ON && thermal_alarm_should_shutoff()) {
             sys_log(LOG_INFO, "Thermal alarm auto-shutoff");
+            session_save();
             web_server_set_mode(MODE_OFF);
             mode = MODE_OFF;
         }

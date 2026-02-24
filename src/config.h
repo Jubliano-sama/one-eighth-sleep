@@ -110,8 +110,23 @@
 #define STATUS_LED_BLINK_MS     500     // LED blink interval
 
 // --- Temperature History ---
-#define TEMP_HISTORY_SIZE       1080     // Store 3 hours at 6 samples/minute
+#define TEMP_HISTORY_SIZE       4320     // Store 12 hours at 6 samples/minute
 #define TEMP_HISTORY_INTERVAL_MS 10000  // Log every 10 seconds
+#define TEMP_HISTORY_SAVE_INTERVAL_MS 300000  // Save to flash every 5 minutes
+
+// --- Ambient Temperature History ---
+#define AMBIENT_HISTORY_SIZE    720      // Store 12 hours at 1 sample/minute
+#define AMBIENT_HISTORY_INTERVAL_MS 60000 // Log every 60 seconds
+
+// --- Sleep Session Export ---
+#define SESSION_SLOT_COUNT      5        // Number of save slots
+#define SESSION_DOWNSAMPLE      3        // Save every 3rd entry (30s intervals)
+#define SESSION_MAX_ENTRIES     1440     // Max entries per session (12h at 30s)
+
+// --- FF Curve Scan ---
+#define FF_SCAN_MAX_POINTS      30
+#define TASK_STACK_FFSCAN       6144
+#define TASK_PRIORITY_FFSCAN    1       // Lowest priority, won't interfere with control
 
 // --- Display ---
 #define DISPLAY_UPDATE_MS       1000    // Update OLED every 1 second

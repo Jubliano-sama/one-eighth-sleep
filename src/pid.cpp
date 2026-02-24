@@ -13,8 +13,14 @@ static float switchoverThreshold = 2.5f;
 static float ffGainHeat = 0.0f;   // Applied when setpoint > ambient
 static float ffGainCool = 0.0f;   // Applied when setpoint < ambient
 static float ambientTemp = 20.0f;
+static float ambientEma = NAN;         // EMA-smoothed ambient for FF calculation
+static const float AMBIENT_EMA_TAU = 1800.0f;  // 30-minute time constant (seconds)
+static unsigned long lastAmbientUpdate = 0;
 static float bodyHeatOffset = 14.0f;  // °C added to ambient when occupied
 static bool bedOccupied = false;
+static float bodyHeatEma = 0.0f;           // EMA-smoothed body heat contribution
+static const float BODY_HEAT_EMA_TAU = 300.0f;  // 5-minute time constant (seconds)
+static unsigned long lastBodyHeatUpdate = 0;
 
 // Last computed term values (for diagnostics)
 static float lastFFTerm = 0.0f;
@@ -134,8 +140,23 @@ float pid_compute(float input) {
 
     state.lastTime = now;
 
-    // Feedforward: use effective ambient (includes body heat when occupied)
-    float effectiveAmbient = ambientTemp + (bedOccupied ? bodyHeatOffset : 0.0f);
+    // Feedforward: use EMA-smoothed ambient (30min tau) and EMA-smoothed body heat (5min tau)
+    // to avoid FF output jumps from ambient fluctuations or occupancy toggles
+    float smoothedAmbient = isnan(ambientEma) ? ambientTemp : ambientEma;
+
+    // Ramp body heat contribution toward target (occupied ? bodyHeatOffset : 0)
+    float bodyHeatTarget = bedOccupied ? bodyHeatOffset : 0.0f;
+    unsigned long nowMs = millis();
+    float bhDt = (nowMs - lastBodyHeatUpdate) / 1000.0f;
+    if (lastBodyHeatUpdate == 0 || bhDt > 60.0f) {
+        bodyHeatEma = bodyHeatTarget;  // Initialize or clamp after long gap
+    } else if (bhDt > 0.0f) {
+        float bhAlpha = bhDt / (BODY_HEAT_EMA_TAU + bhDt);
+        bodyHeatEma = bhAlpha * bodyHeatTarget + (1.0f - bhAlpha) * bodyHeatEma;
+    }
+    lastBodyHeatUpdate = nowMs;
+
+    float effectiveAmbient = smoothedAmbient + bodyHeatEma;
     float tempDiff = state.setpoint - effectiveAmbient;
     float ffTerm = (tempDiff >= 0) ? (ffGainHeat * tempDiff) : (ffGainCool * tempDiff);
 
@@ -207,9 +228,9 @@ float pid_get_switchover(void) {
 
 void pid_set_feedforward(float heatGain, float coolGain) {
     if (heatGain < 0.0f) heatGain = 0.0f;
-    if (heatGain > 50.0f) heatGain = 50.0f;
+    if (heatGain > 255.0f) heatGain = 255.0f;
     if (coolGain < 0.0f) coolGain = 0.0f;
-    if (coolGain > 50.0f) coolGain = 50.0f;
+    if (coolGain > 255.0f) coolGain = 255.0f;
     ffGainHeat = heatGain;
     ffGainCool = coolGain;
     sys_log(LOG_INFO, "Feedforward: heat=%.1f%%/°C cool=%.1f%%/°C", heatGain / 2.55f, coolGain / 2.55f);
@@ -225,11 +246,28 @@ void pid_set_ambient(float temp) {
     if (diff < 0) diff = -diff;
     if (diff < 0.05f) return;  // Suppress noise from sensor jitter
     ambientTemp = temp;
-    sys_log(LOG_INFO, "Ambient temperature: %.1f°C", temp);
+
+    // Update EMA for FF calculation (30-minute time constant)
+    unsigned long now = millis();
+    if (isnan(ambientEma)) {
+        ambientEma = temp;  // Initialize on first reading
+        lastAmbientUpdate = now;
+    } else {
+        float dt = (now - lastAmbientUpdate) / 1000.0f;
+        if (dt > 0.0f) {
+            float alpha = dt / (AMBIENT_EMA_TAU + dt);
+            ambientEma = alpha * temp + (1.0f - alpha) * ambientEma;
+            lastAmbientUpdate = now;
+        }
+    }
 }
 
 float pid_get_ambient(void) {
-    return ambientTemp;
+    return ambientTemp;  // Raw measured value (for display)
+}
+
+float pid_get_ambient_ema(void) {
+    return isnan(ambientEma) ? ambientTemp : ambientEma;
 }
 
 void pid_set_body_heat(float offset) {

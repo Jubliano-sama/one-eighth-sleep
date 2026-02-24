@@ -60,7 +60,8 @@ void pid_get_feedforward(float* heatGain, float* coolGain);
 
 // Ambient temperature (°C) used by feedforward calculation
 void pid_set_ambient(float temp);
-float pid_get_ambient(void);
+float pid_get_ambient(void);      // Raw measured value (for display)
+float pid_get_ambient_ema(void);  // EMA-smoothed (30min tau, for FF calculation)
 
 // Body heat offset (°C) added to ambient when bed is occupied
 void pid_set_body_heat(float offset);

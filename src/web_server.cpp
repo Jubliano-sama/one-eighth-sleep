@@ -10,9 +10,11 @@
 #include "storage.h"
 #include "temp_history.h"
 #include "sys_log.h"
+#include "ff_scan.h"
 
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
+#include <Update.h>
 
 static AsyncWebServer server(HTTP_PORT);
 static bool serverRunning = false;
@@ -103,7 +105,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .time-input { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
         .time-input input { width: 60px; text-align: center; }
         .chart-container { position: relative; height: 200px; margin-top: 10px; }
-        #tempChart { width: 100%; height: 100%; }
+        #tempChart, #ambientChart { width: 100%; height: 100%; }
         .chart-controls { display: flex; gap: 6px; justify-content: flex-end; margin-bottom: 6px; }
         .chart-range-btn { background: #3d2c1f; color: #a89080; border: 1px solid #5a3e2e; padding: 3px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; }
         .chart-range-btn.active { background: #f5a623; color: #1a0f0a; border-color: #f5a623; }
@@ -180,10 +182,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
             <h2>Temperature Control</h2>
             <div class="system-time" id="systemTime">--:--</div>
             <div class="alarm-active" id="alarmActive">Wake-Up Warming Active</div>
+            <div class="alarm-active" id="ffScanBanner" style="display:none;background:#1a3a4a;color:#4fc3f7">FF Scan: <span id="ffScanBannerText">--</span></div>
             <div class="temp-display">
                 <span class="temp-value" id="currentTemp">--</span>
                 <span class="temp-unit">°C</span>
                 <div class="temp-target">Target: <span id="targetTemp">--</span>°C</div>
+                <div class="temp-target" id="ambientDisplay" style="color:#888;display:none">Room: <span id="ambientTemp">--</span>°C <span id="ambientEmaDisplay" style="font-size:11px;color:#666"></span></div>
             </div>
             <button class="power-btn" id="powerBtn" onclick="togglePower()">Start Sleep</button>
             <div style="display:flex; gap:10px; margin-top:10px">
@@ -319,6 +323,13 @@ static const char index_html[] PROGMEM = R"rawliteral(
         </div>
 
         <div class="card">
+            <h2>Room Temperature</h2>
+            <div class="chart-container" style="height:120px">
+                <canvas id="ambientChart"></canvas>
+            </div>
+        </div>
+
+        <div class="card">
             <h2>System Log</h2>
             <div class="log-controls">
                 <button class="active" onclick="setLogFilter(-1, this)">All</button>
@@ -326,10 +337,17 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <button onclick="setLogFilter(1, this)">Warn</button>
                 <button onclick="setLogFilter(0, this)">Info</button>
                 <span style="flex:1"></span>
+                <button onclick="showPersistentLogs()">Boot Log</button>
                 <button onclick="clearLogDisplay()">Clear</button>
                 <label style="font-size:12px;color:#a89080;cursor:pointer"><input type="checkbox" id="logAutoScroll" checked style="accent-color:#f5a623"> Auto-scroll</label>
             </div>
             <div class="log-area" id="logArea"></div>
+        </div>
+
+        <div class="card">
+            <h2>Saved Sessions</h2>
+            <p style="color:#a89080;font-size:12px;margin-bottom:8px">Sleep sessions are auto-saved when stopped. Up to 5 slots.</p>
+            <div id="sessionList" style="font-size:13px">Loading...</div>
         </div>
 
         <div class="card">
@@ -367,6 +385,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         <div class="card">
             <h2>Advanced</h2>
+            <a href="/update" class="btn" style="display:inline-block;text-align:center;text-decoration:none;margin-bottom:8px">Update Firmware</a>
             <button class="btn btn-danger" onclick="factoryReset()">Factory Reset</button>
         </div>
 
@@ -396,11 +415,29 @@ static const char index_html[] PROGMEM = R"rawliteral(
                         </div>
                         <p style="color:#a89080; font-size:12px; margin-top:5px">Ambient = room temp. Body heat = offset added when in bed (effective ambient = ambient + body heat).</p>
                         <div class="input-row" style="margin-top:10px">
-                            <div class="input-group"><label>FF Heat (%/°C)</label><input type="number" id="settingFFHeat" min="0" max="20" step="0.1" value="0"></div>
-                            <div class="input-group"><label>FF Cool (%/°C)</label><input type="number" id="settingFFCool" min="0" max="20" step="0.1" value="0"></div>
+                            <div class="input-group"><label>FF Heat (%/°C)</label><input type="number" id="settingFFHeat" min="0" max="100" step="0.1" value="0"></div>
+                            <div class="input-group"><label>FF Cool (%/°C)</label><input type="number" id="settingFFCool" min="0" max="100" step="0.1" value="0"></div>
                         </div>
                         <button class="btn btn-secondary" style="width:100%;margin-top:8px;font-size:12px;padding:6px" onclick="calibrateFF()">Calibrate from history</button>
                         <div id="ffCalibResult" style="display:none;margin-top:6px;padding:8px;background:#2a1a0e;border:1px solid #5a3e2e;border-radius:4px;font-size:12px;color:#d4c4b0"></div>
+                        <button class="btn btn-secondary" style="width:100%;margin-top:4px;font-size:12px;padding:6px" onclick="toggleFFCurve()">FF Curve Scan</button>
+                        <div id="ffCurvePanel" style="display:none;margin-top:6px;padding:8px;background:#2a1a0e;border:1px solid #5a3e2e;border-radius:8px">
+                            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">
+                                <div style="flex:1;min-width:55px"><label style="color:#888">From °C</label><input type="number" id="ffCurveMin" value="18" step="0.5" style="width:100%"></div>
+                                <div style="flex:1;min-width:55px"><label style="color:#888">To °C</label><input type="number" id="ffCurveMax" value="30" step="0.5" style="width:100%"></div>
+                                <div style="flex:1;min-width:55px"><label style="color:#888">Step °C</label><input type="number" id="ffCurveStep" value="1" min="0.5" max="5" step="0.5" style="width:100%"></div>
+                            </div>
+                            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">
+                                <div style="flex:1;min-width:55px"><label style="color:#888">Settle min</label><input type="number" id="ffCurveSettle" value="5" min="1" max="30" step="1" style="width:100%"></div>
+                                <div style="flex:1;min-width:55px"><label style="color:#888">Measure min</label><input type="number" id="ffCurveMeasure" value="2" min="1" max="10" step="1" style="width:100%"></div>
+                            </div>
+                            <div style="display:flex;gap:6px">
+                                <button class="btn" id="ffCurveStartBtn" style="flex:1;font-size:12px;padding:5px;margin-bottom:8px" onclick="startFFCurve()">Start Scan</button>
+                                <button class="btn btn-danger" id="ffCurveStopBtn" style="flex:1;font-size:12px;padding:5px;margin-bottom:8px;display:none" onclick="stopFFCurve()">Stop</button>
+                            </div>
+                            <div id="ffCurveTable" style="display:none;max-height:200px;overflow-y:auto;font-size:11px"></div>
+                            <div id="ffCurveStatus" style="font-size:11px;color:#888;margin-top:4px"></div>
+                        </div>
                         <p style="color:#a89080; font-size:12px; margin-top:5px">Feedforward: predicted power per degree above (heat) / below (cool) effective ambient.</p>
                         <div class="input-group" style="margin-top:10px">
                             <label>Integral Clamp (%)</label>
@@ -603,6 +640,18 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
                 document.getElementById('currentTemp').textContent = data.temperature.toFixed(1);
                 document.getElementById('targetTemp').textContent = data.target.toFixed(1);
+
+                // Ambient temperature display (raw measured + EMA for FF)
+                if (data.ambientTemp !== undefined && !isNaN(data.ambientTemp)) {
+                    document.getElementById('ambientDisplay').style.display = 'block';
+                    document.getElementById('ambientTemp').textContent = data.ambientTemp.toFixed(1);
+                    const emaEl = document.getElementById('ambientEmaDisplay');
+                    if (data.ambientEma !== undefined) {
+                        emaEl.textContent = '(FF: ' + data.ambientEma.toFixed(1) + ')';
+                    }
+                } else {
+                    document.getElementById('ambientDisplay').style.display = 'none';
+                }
 
                 // Pump failure warning
                 const warning = document.getElementById('pumpWarning');
@@ -965,10 +1014,11 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
             // 3. Start the system
             const preWarm = sleepModalProfile === 'custom' && document.getElementById('modalPreWarm').checked;
+            const inBed = sleepModalProfile !== 'steady' && !preWarm;
             await apiFetch(API + '/api/mode', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mode: 1, preWarm: preWarm })
+                body: JSON.stringify({ mode: 1, preWarm: preWarm, inBed: inBed })
             });
 
             closeSleepModal();
@@ -1349,62 +1399,246 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         function calibrateFF() {
             const result = document.getElementById('ffCalibResult');
-            const ambient = parseFloat(document.getElementById('settingAmbient').value) || 20;
-            const bodyHeat = parseFloat(document.getElementById('settingBodyHeat').value) || 14;
             const data = chartData.data;
             const iMs = chartData.intervalMs || 10000;
             const windowSize = Math.max(2, Math.ceil(60000 / iMs));  // 1 minute of samples
+            const settleOut = Math.ceil(300000 / iMs);  // 5 min after getting out of bed
+            const settleIn = Math.ceil(600000 / iMs);   // 10 min after getting into bed
+            const dtSec = iMs / 1000;  // seconds per sample
             if (!data || data.length < windowSize) {
                 result.style.display = 'block';
                 result.textContent = 'Not enough history data. Run the system for a while first.';
                 return;
             }
-            // Find stable points: max temp delta < 0.2°C over 1 minute window
-            let heatSamples = [], coolSamples = [];
+            // Mark transition zones: samples since last occupancy change
+            let sinceTransition = new Array(data.length);
+            sinceTransition[0] = 999999;
+            for (let i = 1; i < data.length; i++) {
+                if (data[i].o !== data[i-1].o) sinceTransition[i] = 0;
+                else sinceTransition[i] = sinceTransition[i-1] + 1;
+            }
+            // Stability weight: based on absolute celsius-seconds over window
+            // 0 C*s → weight 1.0, 6 C*s → weight 0.33
+            // w = 1 / (1 + k * absCS), k = (1/0.33 - 1) / 6 ≈ 0.338
+            const stabK = (1/0.33 - 1) / 6;
+            // Collect weighted samples
+            let heatAbove = [], heatBelow = [];  // above/below target
+            let coolAbove = [], coolBelow = [];
+            let outBedPower = [], inBedPower = [];
             for (let i = windowSize - 1; i < data.length; i++) {
                 const d = data[i];
                 if (d.t === null || isNaN(d.t) || d.p === undefined) continue;
-                // Check stability: all samples in window within 0.2°C of each other
+                if (d.a === undefined || d.a === null) continue;
+                // Check stability: all samples in window within 0.2C
                 let wMin = d.t, wMax = d.t, stable = true;
-                for (let j = i - windowSize + 1; j < i; j++) {
+                let absCS = 0;  // absolute celsius-seconds
+                for (let j = i - windowSize + 1; j <= i; j++) {
                     if (data[j].t === null || isNaN(data[j].t)) { stable = false; break; }
                     if (data[j].t < wMin) wMin = data[j].t;
                     if (data[j].t > wMax) wMax = data[j].t;
+                    absCS += Math.abs(data[j].t - d.g) * dtSec;
                 }
                 if (!stable || (wMax - wMin) > 0.2) continue;
-                // Guess effective ambient: use ambient + body heat if cooling
-                const effAmb = (d.p < 0 || (d.g < ambient + 5)) ? ambient + bodyHeat : ambient;
-                const tempDiff = d.g - effAmb;
+                const stabWeight = 1 / (1 + stabK * absCS);
+                const isOut = d.o === 0;
+                const isIn = d.o === 1;
+                if (isOut && sinceTransition[i] < settleOut) continue;
+                if (isIn && sinceTransition[i] < settleIn) continue;
+                const tempDiff = d.g - d.a;  // target - measured ambient
                 const pwr = d.p;
+                const belowTarget = d.t < d.g;
+                // Collect for body heat calculation (in-bed, with weight)
+                if (isIn && Math.abs(tempDiff) > 0.5 && pwr !== 0) {
+                    inBedPower.push({ diff: tempDiff, pwr: pwr, w: stabWeight });
+                }
+                // FF calibration: only out-of-bed data
+                if (!isOut) continue;
+                const sample = { val: 0, w: stabWeight };
                 if (tempDiff > 0.5 && pwr > 0) {
-                    heatSamples.push(pwr / tempDiff);
+                    sample.val = pwr / tempDiff;
+                    (belowTarget ? heatBelow : heatAbove).push(sample);
+                    outBedPower.push({ diff: tempDiff, pwr: pwr, w: stabWeight });
                 } else if (tempDiff < -0.5 && pwr < 0) {
-                    coolSamples.push((-pwr) / (-tempDiff));
+                    sample.val = (-pwr) / (-tempDiff);
+                    (belowTarget ? coolBelow : coolAbove).push(sample);
+                    outBedPower.push({ diff: tempDiff, pwr: pwr, w: stabWeight });
                 }
             }
-            let heatGain = 0, coolGain = 0;
-            let heatN = heatSamples.length, coolN = coolSamples.length;
-            if (heatN > 0) heatGain = heatSamples.reduce((a,b) => a+b, 0) / heatN;
-            if (coolN > 0) coolGain = coolSamples.reduce((a,b) => a+b, 0) / coolN;
-            // Underestimate by 7.5%
-            heatGain *= 0.925;
-            coolGain *= 0.925;
+            // Weighted average balancing above/below target groups equally
+            function balancedWeightedAvg(above, below) {
+                if (above.length === 0 && below.length === 0) return { avg: 0, n: 0 };
+                const wAvg = (arr) => {
+                    const tw = arr.reduce((s,p) => s + p.w, 0);
+                    return tw > 0 ? arr.reduce((s,p) => s + p.val * p.w, 0) / tw : 0;
+                };
+                const n = above.length + below.length;
+                if (above.length === 0) return { avg: wAvg(below), n };
+                if (below.length === 0) return { avg: wAvg(above), n };
+                // Both groups present: equal weight each
+                return { avg: (wAvg(above) + wAvg(below)) / 2, n };
+            }
+            const heat = balancedWeightedAvg(heatAbove, heatBelow);
+            const cool = balancedWeightedAvg(coolAbove, coolBelow);
+            let heatGain = heat.avg * 0.925;
+            let coolGain = cool.avg * 0.925;
+            // Calculate body heat offset using current FF gains
+            // Uses the set FF value as reference gain, so it works with only in-bed data
+            let bodyHeatEst = null;
+            if (inBedPower.length > 3) {
+                const curFFHeat = parseFloat(document.getElementById('settingFFHeat').value) || 0;
+                const curFFCool = parseFloat(document.getElementById('settingFFCool').value) || 0;
+                // Weight heat/cool gains by which direction dominates the in-bed samples
+                const posCount = inBedPower.filter(p => p.diff > 0).length;
+                const negCount = inBedPower.filter(p => p.diff < 0).length;
+                let refGain = 0;
+                if (posCount > 0 && negCount > 0) {
+                    refGain = (curFFHeat * posCount + curFFCool * negCount) / (posCount + negCount);
+                } else if (posCount > 0) {
+                    refGain = curFFHeat;
+                } else {
+                    refGain = curFFCool;
+                }
+                if (Math.abs(refGain) > 0.1) {
+                    const inTW = inBedPower.reduce((s,p) => s + p.w, 0);
+                    const avgResidual = inTW > 0 ? inBedPower.reduce((s,p) => s + (p.pwr - refGain * p.diff) * p.w, 0) / inTW : 0;
+                    bodyHeatEst = -(avgResidual / refGain);
+                }
+            }
             result.style.display = 'block';
-            if (heatN === 0 && coolN === 0) {
-                result.textContent = 'No stable data found. Need periods where temp varies < 0.2°C over 1 minute.';
+            if (heat.n === 0 && cool.n === 0 && inBedPower.length <= 3) {
+                result.textContent = 'No stable data found. Need periods where temp varies < 0.2C over 1 min. For FF calibration, need out-of-bed data. For body heat, in-bed data with current FF gains is sufficient.';
                 return;
             }
-            let msg = 'Calculated (−7.5%): ';
-            msg += 'Heat ' + heatGain.toFixed(1) + '%/°C (' + heatN + ' pts)';
-            msg += ', Cool ' + coolGain.toFixed(1) + '%/°C (' + coolN + ' pts)';
-            msg += '<br><button class="btn" style="font-size:11px;padding:4px 12px;margin-top:6px" onclick="applyFFCalib(' + heatGain.toFixed(2) + ',' + coolGain.toFixed(2) + ')">Apply</button>';
+            let msg = 'Calculated (-7.5%): ';
+            msg += 'Heat ' + heatGain.toFixed(1) + '%/C (' + heat.n + ' pts)';
+            msg += ', Cool ' + coolGain.toFixed(1) + '%/C (' + cool.n + ' pts)';
+            if (bodyHeatEst !== null) {
+                msg += '<br>Body heat offset: ' + bodyHeatEst.toFixed(1) + 'C';
+            }
+            msg += '<br><button class="btn" style="font-size:11px;padding:4px 12px;margin-top:6px" onclick="applyFFCalib(' + heatGain.toFixed(2) + ',' + coolGain.toFixed(2) + ',' + (bodyHeatEst !== null ? bodyHeatEst.toFixed(2) : 'null') + ')">Apply</button>';
             result.innerHTML = msg;
         }
 
-        function applyFFCalib(heat, cool) {
+        function applyFFCalib(heat, cool, bodyHeat) {
             document.getElementById('settingFFHeat').value = heat.toFixed(1);
             document.getElementById('settingFFCool').value = cool.toFixed(1);
+            if (bodyHeat !== null) {
+                document.getElementById('settingBodyHeat').value = bodyHeat.toFixed(1);
+            }
             document.getElementById('ffCalibResult').style.display = 'none';
+        }
+
+        function toggleFFCurve() {
+            const panel = document.getElementById('ffCurvePanel');
+            panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+            if (panel.style.display !== 'none') pollFFScan();
+        }
+
+        let ffPollTimer = null;
+
+        async function startFFCurve() {
+            const from = parseFloat(document.getElementById('ffCurveMin').value);
+            const to = parseFloat(document.getElementById('ffCurveMax').value);
+            const step = parseFloat(document.getElementById('ffCurveStep').value) || 1;
+            const settle = parseInt(document.getElementById('ffCurveSettle').value) || 5;
+            const measure = parseInt(document.getElementById('ffCurveMeasure').value) || 2;
+            if (isNaN(from) || isNaN(to) || from >= to) {
+                document.getElementById('ffCurveStatus').textContent = 'Invalid range.';
+                return;
+            }
+            try {
+                const res = await apiFetch(API + '/api/ffscan', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'start', from, to, step, settle, measure })
+                });
+                const r = await res.json();
+                if (r.error) {
+                    document.getElementById('ffCurveStatus').textContent = r.error;
+                    return;
+                }
+            } catch(e) {
+                document.getElementById('ffCurveStatus').textContent = 'Failed to start scan.';
+                return;
+            }
+            document.getElementById('ffCurveStartBtn').style.display = 'none';
+            document.getElementById('ffCurveStopBtn').style.display = 'block';
+            startFFPoll();
+        }
+
+        async function stopFFCurve() {
+            try {
+                await apiFetch(API + '/api/ffscan', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'stop' })
+                });
+            } catch(e) {}
+        }
+
+        function startFFPoll() {
+            if (ffPollTimer) return;
+            ffPollTimer = setInterval(pollFFScan, 3000);
+        }
+
+        async function pollFFScan() {
+            try {
+                const res = await apiFetch(API + '/api/ffscan');
+                const data = await res.json();
+                const status = document.getElementById('ffCurveStatus');
+                const banner = document.getElementById('ffScanBanner');
+                const bannerText = document.getElementById('ffScanBannerText');
+                if (data.running) {
+                    document.getElementById('ffCurveStartBtn').style.display = 'none';
+                    document.getElementById('ffCurveStopBtn').style.display = 'block';
+                    const step = data.currentStep + 1;
+                    const total = data.totalSteps;
+                    const phase = data.phase;
+                    const remain = data.phaseRemainingSec;
+                    const msg = 'Step ' + step + '/' + total + ': ' + phase + ' (' + remain + 's)';
+                    status.textContent = msg;
+                    banner.style.display = 'block';
+                    bannerText.textContent = msg;
+                    if (!ffPollTimer) startFFPoll();
+                } else {
+                    document.getElementById('ffCurveStartBtn').style.display = 'block';
+                    document.getElementById('ffCurveStopBtn').style.display = 'none';
+                    banner.style.display = 'none';
+                    if (ffPollTimer) { clearInterval(ffPollTimer); ffPollTimer = null; }
+                    if (data.done && data.results && data.results.length > 0) {
+                        status.textContent = 'Saved data: ' + data.results.length + ' points.';
+                    } else if (data.done) {
+                        status.textContent = 'Scan complete.';
+                    } else {
+                        status.textContent = 'No saved data. Run a scan to calibrate.';
+                    }
+                }
+                if (data.results && data.results.length > 0) {
+                    renderFFCurve(data.results);
+                }
+            } catch(e) {}
+        }
+
+        function renderFFCurve(results) {
+            const container = document.getElementById('ffCurveTable');
+            if (!results || !results.length) {
+                container.style.display = 'none';
+                return;
+            }
+            container.style.display = 'block';
+            let html = '<table style="width:100%;border-collapse:collapse">';
+            html += '<tr style="color:#888"><th>Target</th><th>Power</th><th>Ambient</th><th>FF</th></tr>';
+            for (const r of results) {
+                const pwrColor = r.pwr >= 0 ? '#f5a623' : '#4fc3f7';
+                html += '<tr>';
+                html += '<td style="text-align:center">' + r.target.toFixed(1) + '</td>';
+                html += '<td style="text-align:center;color:' + pwrColor + '">' + r.pwr.toFixed(1) + '%</td>';
+                html += '<td style="text-align:center">' + (r.amb !== null ? r.amb.toFixed(1) : '-') + '</td>';
+                html += '<td style="text-align:center;color:#4fc3f7">' + (r.ff !== null ? r.ff.toFixed(2) : '-') + '</td>';
+                html += '</tr>';
+            }
+            html += '</table>';
+            container.innerHTML = html;
         }
 
         async function setSensorRole(addr, role) {
@@ -1474,6 +1708,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         // Temperature chart
         let chartData = { data: [], intervalMs: 30000 };
+        let ambientChartData = { data: [], intervalMs: 60000 };
         let historyRangeMinutes = 360; // 6h default
 
         function setHistoryRange(minutes, btn) {
@@ -1482,6 +1717,153 @@ static const char index_html[] PROGMEM = R"rawliteral(
             btn.classList.add('active');
             drawChart();
         }
+
+        function drawAmbientChart() {
+            const canvas = document.getElementById('ambientChart');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * 2;
+            canvas.height = rect.height * 2;
+            ctx.scale(2, 2);
+
+            const w = rect.width, h = rect.height;
+            const padding = { top: 15, right: 10, bottom: 20, left: 40 };
+            const chartW = w - padding.left - padding.right;
+            const chartH = h - padding.top - padding.bottom;
+
+            ctx.clearRect(0, 0, w, h);
+
+            // Slice to selected time range
+            const iMs = ambientChartData.intervalMs || 60000;
+            const maxEntries = Math.ceil(historyRangeMinutes * 60000 / iMs);
+            const vis = ambientChartData.data.slice(-maxEntries);
+
+            if (vis.length < 2) {
+                ctx.fillStyle = '#888';
+                ctx.font = '14px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('Collecting data...', w/2, h/2);
+                return;
+            }
+
+            const vals = vis.filter(v => v !== null && !isNaN(v));
+            if (vals.length === 0) {
+                ctx.fillStyle = '#888';
+                ctx.font = '14px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('No valid data...', w/2, h/2);
+                return;
+            }
+
+            let minY = Math.min(...vals) - 0.5;
+            let maxY = Math.max(...vals) + 0.5;
+
+            // Horizontal grid lines
+            ctx.strokeStyle = '#3d2c1f';
+            ctx.lineWidth = 1;
+            for (let i = 0; i <= 3; i++) {
+                const y = padding.top + (chartH * i / 3);
+                ctx.beginPath();
+                ctx.moveTo(padding.left, y);
+                ctx.lineTo(w - padding.right, y);
+                ctx.stroke();
+            }
+
+            // Y-axis labels
+            ctx.fillStyle = '#888';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'right';
+            for (let i = 0; i <= 3; i++) {
+                const val = maxY - (maxY - minY) * i / 3;
+                const y = padding.top + (chartH * i / 3);
+                ctx.fillText(val.toFixed(1), padding.left - 5, y + 3);
+            }
+
+            // X-axis time labels (3 ticks: oldest to now)
+            ctx.fillStyle = '#888';
+            ctx.font = '9px sans-serif';
+            const totalMs = vis.length * iMs;
+            const tickCount = 3;
+            for (let i = 0; i < tickCount; i++) {
+                const frac = i / (tickCount - 1);
+                const x = padding.left + frac * chartW;
+                const ageMs = totalMs * (1 - frac);
+                let label;
+                if (ageMs < 90000) {
+                    label = 'now';
+                } else {
+                    const ageMin = Math.round(ageMs / 60000);
+                    label = ageMin >= 60 ? '-' + Math.round(ageMin / 60) + 'h' : '-' + ageMin + 'm';
+                }
+                ctx.textAlign = i === 0 ? 'left' : i === tickCount - 1 ? 'right' : 'center';
+                ctx.fillText(label, x, padding.top + chartH + 12);
+            }
+
+            // Draw ambient line
+            ctx.strokeStyle = '#4fc3f7';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            vis.forEach((val, i) => {
+                if (val === null || isNaN(val)) return;
+                const x = padding.left + (i / (vis.length - 1)) * chartW;
+                const y = padding.top + ((maxY - val) / (maxY - minY)) * chartH;
+                if (i === 0 || vis[i-1] === null || isNaN(vis[i-1])) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+
+            // Draw cursor line if set
+            if (ambientCursorIdx >= 0 && ambientCursorIdx < vis.length) {
+                const cx = padding.left + (ambientCursorIdx / (vis.length - 1)) * chartW;
+                ctx.strokeStyle = 'rgba(212,196,176,0.4)';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(cx, padding.top);
+                ctx.lineTo(cx, padding.top + chartH);
+                ctx.stroke();
+            }
+
+            // Store chart params for click handler
+            canvas._chartParams = { vis, padding, chartW, chartH, iMs, w, h, minY, maxY };
+        }
+
+        let ambientCursorIdx = -1;
+
+        // Ambient chart click handler
+        (function() {
+            const canvas = document.getElementById('ambientChart');
+            let tooltip = document.getElementById('ambientChartTooltip');
+            if (!tooltip) {
+                tooltip = document.createElement('div');
+                tooltip.id = 'ambientChartTooltip';
+                tooltip.style.cssText = 'position:absolute;background:#2a1a0e;border:1px solid #5a3e2e;color:#d4c4b0;padding:4px 8px;border-radius:4px;font-size:12px;pointer-events:none;display:none;z-index:10;white-space:nowrap';
+                canvas.parentElement.style.position = 'relative';
+                canvas.parentElement.appendChild(tooltip);
+            }
+            canvas.addEventListener('click', function(e) {
+                const p = canvas._chartParams;
+                if (!p || !p.vis.length) { tooltip.style.display = 'none'; ambientCursorIdx = -1; drawAmbientChart(); return; }
+                const rect = canvas.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                const dataX = (x - p.padding.left) / p.chartW;
+                if (dataX < 0 || dataX > 1) { tooltip.style.display = 'none'; ambientCursorIdx = -1; drawAmbientChart(); return; }
+                const idx = Math.round(dataX * (p.vis.length - 1));
+                const val = p.vis[idx];
+                if (val === null || val === undefined || isNaN(val)) { tooltip.style.display = 'none'; ambientCursorIdx = -1; drawAmbientChart(); return; }
+                ambientCursorIdx = idx;
+                const ageMs = (p.vis.length - 1 - idx) * p.iMs;
+                const ageMin = Math.round(ageMs / 60000);
+                const ageStr = ageMin >= 60 ? Math.floor(ageMin/60) + 'h' + (ageMin%60 ? (ageMin%60)+'m' : '') + ' ago' : ageMin + 'm ago';
+                tooltip.textContent = val.toFixed(1) + '°C | ' + ageStr;
+                tooltip.style.display = 'block';
+                drawAmbientChart();
+                tooltip.style.left = Math.min(x, p.w - tooltip.offsetWidth - 5) + 'px';
+                tooltip.style.top = (y - 30) + 'px';
+            });
+            canvas.addEventListener('mouseleave', function() { tooltip.style.display = 'none'; ambientCursorIdx = -1; drawAmbientChart(); });
+        })();
 
         function drawChart() {
             const canvas = document.getElementById('tempChart');
@@ -1656,8 +2038,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 } else {
                     chartData.data = resp.data || [];
                     chartData.intervalMs = resp.intervalMs || 30000;
+                    // Store ambient data
+                    ambientChartData.data = resp.ambient || [];
+                    ambientChartData.intervalMs = resp.ambientIntervalMs || 60000;
                 }
                 drawChart();
+                drawAmbientChart();
             } catch (e) { console.error('History fetch failed:', e); }
         }
 
@@ -1680,6 +2066,44 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         function clearLogDisplay() {
             document.getElementById('logArea').innerHTML = '';
+        }
+
+        async function showPersistentLogs() {
+            try {
+                const res = await apiFetch(API + '/api/logs/persistent');
+                const entries = await res.json();
+                const area = document.getElementById('logArea');
+                if (entries.length === 0) {
+                    const div = document.createElement('div');
+                    div.className = 'log-entry log-info';
+                    div.innerHTML = '<span class="log-level">INF</span>No persistent logs';
+                    area.insertBefore(div, area.firstChild);
+                    return;
+                }
+                // Insert separator
+                const sep = document.createElement('div');
+                sep.className = 'log-entry';
+                sep.style.cssText = 'color:#f5a623;border-bottom:1px solid #5a3e2e;padding:4px 0';
+                sep.textContent = '--- Persistent logs (WARN/ERROR across reboots) ---';
+                area.insertBefore(sep, area.firstChild);
+                // Insert entries oldest-first after separator
+                let insertAfter = sep;
+                entries.forEach(e => {
+                    const div = document.createElement('div');
+                    div.className = 'log-entry ' + logClasses[e.l];
+                    div.dataset.level = e.l;
+                    div.innerHTML = '<span class="log-time">B' + e.b + ' ' + formatLogTime(e.t) + '</span><span class="log-level">' + logLevels[e.l] + '</span>' + e.m.replace(/</g,'&lt;');
+                    if (logFilter !== -1 && e.l !== logFilter) div.style.display = 'none';
+                    insertAfter.after(div);
+                    insertAfter = div;
+                });
+                // End separator
+                const end = document.createElement('div');
+                end.className = 'log-entry';
+                end.style.cssText = 'color:#f5a623;border-bottom:1px solid #5a3e2e;padding:4px 0';
+                end.textContent = '--- End persistent logs ---';
+                insertAfter.after(end);
+            } catch (e) { console.error('Persistent log fetch failed:', e); }
         }
 
         function formatLogTime(ms) {
@@ -1723,13 +2147,88 @@ static const char index_html[] PROGMEM = R"rawliteral(
         setTimeout(fetchHistory, 500);
         setTimeout(fetchSettings, 1000);
         setTimeout(fetchLogs, 1500);
+        setTimeout(pollFFScan, 2000);  // Check if scan is running on page load
+
+        // --- Saved Sessions ---
+        async function fetchSessions() {
+            try {
+                const res = await apiFetch(API + '/api/sessions');
+                const data = await res.json();
+                const el = document.getElementById('sessionList');
+                if (!data.slots) { el.textContent = 'Error loading sessions'; return; }
+                let html = '';
+                let hasAny = false;
+                data.slots.forEach(s => {
+                    if (s.empty) return;
+                    hasAny = true;
+                    const d = s.epoch > 0 ? new Date(s.epoch * 1000) : null;
+                    const label = d ? d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : 'Unknown time';
+                    const dur = s.durationMin || 0;
+                    const hrs = Math.floor(dur / 60);
+                    const mins = dur % 60;
+                    const durStr = hrs > 0 ? hrs + 'h ' + mins + 'm' : mins + 'm';
+                    html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #3d2c1f">';
+                    html += '<span><b>Slot ' + s.slot + '</b> &mdash; ' + label + ' (' + durStr + ', ' + s.entries + ' pts)</span>';
+                    html += '<span>';
+                    html += '<button class="btn" style="font-size:11px;padding:3px 8px;margin-left:4px" onclick="exportSession(' + s.slot + ',\'json\')">JSON</button>';
+                    html += '<button class="btn" style="font-size:11px;padding:3px 8px;margin-left:4px" onclick="exportSession(' + s.slot + ',\'csv\')">CSV</button>';
+                    html += '<button class="btn" style="font-size:11px;padding:3px 8px;margin-left:4px;background:#5a2020" onclick="deleteSession(' + s.slot + ')">Del</button>';
+                    html += '</span></div>';
+                });
+                if (!hasAny) html = '<span style="color:#a89080">No saved sessions yet. Sessions auto-save when stopped.</span>';
+                el.innerHTML = html;
+            } catch (e) { console.error('Sessions fetch failed:', e); }
+        }
+
+        async function exportSession(slot, fmt) {
+            try {
+                const res = await apiFetch(API + '/api/session?slot=' + slot);
+                const data = await res.json();
+                let content, filename, mime;
+                if (fmt === 'csv') {
+                    let csv = 'time_s,temperature,target,power_pct,occupied,ambient\n';
+                    const dt = (data.intervalMs || 30000) / 1000;
+                    data.data.forEach((d, i) => {
+                        const pwr = d.p || 0;
+                        csv += (i * dt) + ',' + (d.t !== null ? d.t : '') + ',' + d.g + ',' + pwr + ',' + d.o + ',' + (d.a !== undefined ? d.a : '') + '\n';
+                    });
+                    content = csv;
+                    mime = 'text/csv';
+                    filename = 'session_' + slot + '.csv';
+                } else {
+                    content = JSON.stringify(data, null, 2);
+                    mime = 'application/json';
+                    filename = 'session_' + slot + '.json';
+                }
+                const blob = new Blob([content], {type: mime});
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = filename;
+                a.click();
+                URL.revokeObjectURL(a.href);
+            } catch (e) { alert('Export failed: ' + e.message); }
+        }
+
+        async function deleteSession(slot) {
+            if (!confirm('Delete session in slot ' + slot + '?')) return;
+            try {
+                await apiFetch(API + '/api/session?slot=' + slot, {method:'DELETE'});
+                fetchSessions();
+            } catch (e) { alert('Delete failed: ' + e.message); }
+        }
+
+        // Initial draw of charts (will show "Collecting data..." until data arrives)
+        setTimeout(() => { drawChart(); drawAmbientChart(); }, 100);
+
+        // Load saved sessions
+        setTimeout(fetchSessions, 1500);
 
         // Store interval IDs for cleanup on page hide/reload
         pollIntervals.push(setInterval(fetchStatus, 2000));
         pollIntervals.push(setInterval(fetchHistory, 60000));
         pollIntervals.push(setInterval(fetchLogs, 3000));
 
-        window.addEventListener('resize', drawChart);
+        window.addEventListener('resize', function() { drawChart(); drawAmbientChart(); });
     </script>
 </body>
 </html>
@@ -1810,6 +2309,144 @@ static void setupRoutes(void) {
 
     // API: Get temperature history
     server.on("/api/history", HTTP_GET, handleGetHistory);
+
+    // API: List saved sessions
+    server.on("/api/sessions", HTTP_GET, [](AsyncWebServerRequest* request) {
+        String json = "{\"slots\":[";
+        for (uint8_t i = 0; i < SESSION_SLOT_COUNT; i++) {
+            if (i > 0) json += ',';
+            SessionHeader hdr;
+            if (session_get_header(i, &hdr)) {
+                json += "{\"slot\":";
+                json += i;
+                json += ",\"epoch\":";
+                json += hdr.startEpoch;
+                json += ",\"entries\":";
+                json += hdr.entryCount;
+                json += ",\"intervalMs\":";
+                json += hdr.intervalMs;
+                json += ",\"durationMin\":";
+                json += (uint32_t)(hdr.entryCount * hdr.intervalMs / 60000);
+                json += '}';
+            } else {
+                json += "{\"slot\":";
+                json += i;
+                json += ",\"empty\":true}";
+            }
+        }
+        json += "]}";
+        request->send(200, "application/json", json);
+    });
+
+    // API: Get saved session data (chunked to avoid heap exhaustion)
+    server.on("/api/session", HTTP_GET, [](AsyncWebServerRequest* request) {
+        if (!request->hasParam("slot")) {
+            request->send(400, "application/json", "{\"error\":\"Missing slot\"}");
+            return;
+        }
+        uint8_t slot = request->getParam("slot")->value().toInt();
+        if (slot >= SESSION_SLOT_COUNT) {
+            request->send(400, "application/json", "{\"error\":\"Invalid slot\"}");
+            return;
+        }
+        SessionHeader hdr;
+        if (!session_get_header(slot, &hdr)) {
+            request->send(404, "application/json", "{\"error\":\"Slot empty\"}");
+            return;
+        }
+
+        // Capture slot in a static for the chunked callback
+        static uint8_t activeSlot;
+        static SessionHeader activeHdr;
+        static uint16_t sessionIdx;
+        static uint8_t sessionPhase;
+        activeSlot = slot;
+        activeHdr = hdr;
+
+        AsyncWebServerResponse* response = request->beginChunkedResponse(
+            "application/json",
+            [](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+                char* buf = (char*)buffer;
+                size_t written = 0;
+
+                if (index == 0) {
+                    sessionIdx = 0;
+                    sessionPhase = 0;
+                }
+
+                // Phase 0: header
+                if (sessionPhase == 0) {
+                    int n = snprintf(buf, maxLen,
+                        "{\"epoch\":%u,\"intervalMs\":%u,\"data\":[",
+                        activeHdr.startEpoch, activeHdr.intervalMs);
+                    written += n;
+                    sessionPhase = 1;
+                }
+
+                // Phase 1: entries
+                while (sessionPhase == 1 && sessionIdx < activeHdr.entryCount && (maxLen - written) > 80) {
+                    TempHistoryEntry entry;
+                    if (!session_get_entry(activeSlot, sessionIdx, &entry)) {
+                        sessionIdx++;
+                        continue;
+                    }
+                    int pct = (int)(entry.peltierDuty * 100.0f / 255.0f + 0.5f);
+                    if (entry.peltierMode == 2) pct = -pct;
+                    else if (entry.peltierMode == 0) pct = 0;
+                    int n;
+                    if (isnan(entry.temperature)) {
+                        if (!isnan(entry.ambient)) {
+                            n = snprintf(buf + written, maxLen - written,
+                                "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
+                                sessionIdx > 0 ? "," : "", entry.target, pct, entry.occupied, entry.ambient);
+                        } else {
+                            n = snprintf(buf + written, maxLen - written,
+                                "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d}",
+                                sessionIdx > 0 ? "," : "", entry.target, pct, entry.occupied);
+                        }
+                    } else if (!isnan(entry.ambient)) {
+                        n = snprintf(buf + written, maxLen - written,
+                            "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
+                            sessionIdx > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied, entry.ambient);
+                    } else {
+                        n = snprintf(buf + written, maxLen - written,
+                            "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d}",
+                            sessionIdx > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied);
+                    }
+                    written += n;
+                    sessionIdx++;
+                }
+                if (sessionIdx >= activeHdr.entryCount && sessionPhase == 1) {
+                    sessionPhase = 2;
+                }
+
+                // Phase 2: close
+                if (sessionPhase == 2 && (maxLen - written) > 3) {
+                    memcpy(buf + written, "]}", 2);
+                    written += 2;
+                    sessionPhase = 3;
+                }
+
+                if (sessionPhase == 3) return written;
+                return written;
+            });
+        request->send(response);
+    });
+
+    // API: Delete saved session
+    server.on("/api/session", HTTP_DELETE, [](AsyncWebServerRequest* request) {
+        if (!request->hasParam("slot")) {
+            request->send(400, "application/json", "{\"error\":\"Missing slot\"}");
+            return;
+        }
+        uint8_t slot = request->getParam("slot")->value().toInt();
+        if (slot >= SESSION_SLOT_COUNT) {
+            request->send(400, "application/json", "{\"error\":\"Invalid slot\"}");
+            return;
+        }
+        session_delete(slot);
+        request->send(200, "application/json", "{\"success\":true}");
+    });
 
     // API: Get sensor list
     server.on("/api/sensors", HTTP_GET, [](AsyncWebServerRequest* request) {
@@ -1895,6 +2532,83 @@ static void setupRoutes(void) {
     server.on("/api/profiles/active", HTTP_POST, [](AsyncWebServerRequest* request) {},
         NULL, handleSetActiveProfile);
 
+    // API: FF curve scan
+    server.on("/api/ffscan", HTTP_GET, [](AsyncWebServerRequest* request) {
+        FFScanStatus st;
+        ff_scan_get_status(&st);
+
+        String response;
+        response.reserve(512);
+        response = "{\"running\":";
+        response += st.running ? "true" : "false";
+        response += ",\"done\":";
+        response += st.done ? "true" : "false";
+        response += ",\"phase\":\"";
+        response += st.phase;
+        response += "\",\"currentStep\":";
+        response += st.currentStep;
+        response += ",\"totalSteps\":";
+        response += st.totalSteps;
+        response += ",\"phaseRemainingSec\":";
+        response += st.phaseRemainingSec;
+        response += ",\"results\":[";
+
+        FFScanPoint pts[FF_SCAN_MAX_POINTS];
+        uint8_t count = ff_scan_get_results(pts, FF_SCAN_MAX_POINTS);
+        for (uint8_t i = 0; i < count; i++) {
+            if (i > 0) response += ',';
+            response += "{\"target\":";
+            response += String(pts[i].target, 1);
+            response += ",\"pwr\":";
+            response += String(pts[i].avgPower, 1);
+            response += ",\"amb\":";
+            response += isnan(pts[i].avgAmbient) ? "null" : String(pts[i].avgAmbient, 1);
+            response += ",\"temp\":";
+            response += isnan(pts[i].avgTemp) ? "null" : String(pts[i].avgTemp, 1);
+            response += ",\"ff\":";
+            response += isnan(pts[i].ff) ? "null" : String(pts[i].ff, 2);
+            response += ",\"n\":";
+            response += pts[i].samples;
+            response += '}';
+        }
+        response += "]}";
+        request->send(200, "application/json", response);
+    });
+
+    server.on("/api/ffscan", HTTP_POST, [](AsyncWebServerRequest* request) {},
+        NULL, [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+        (void)index; (void)total;
+        JsonDocument doc;
+        if (deserializeJson(doc, data, len)) {
+            request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+            return;
+        }
+        const char* action = doc["action"];
+        if (!action) {
+            request->send(400, "application/json", "{\"error\":\"Missing action\"}");
+            return;
+        }
+        if (strcmp(action, "stop") == 0) {
+            ff_scan_stop();
+            request->send(200, "application/json", "{\"success\":true}");
+            return;
+        }
+        if (strcmp(action, "start") == 0) {
+            float from = doc["from"] | 18.0f;
+            float to = doc["to"] | 30.0f;
+            float step = doc["step"] | 1.0f;
+            uint32_t settle = doc["settle"] | (uint32_t)5;
+            uint32_t measure = doc["measure"] | (uint32_t)2;
+            if (ff_scan_start(from, to, step, settle, measure)) {
+                request->send(200, "application/json", "{\"success\":true}");
+            } else {
+                request->send(400, "application/json", "{\"error\":\"Scan already running or invalid params\"}");
+            }
+            return;
+        }
+        request->send(400, "application/json", "{\"error\":\"Unknown action\"}");
+    });
+
     // API: Get system logs
     server.on("/api/logs", HTTP_GET, [](AsyncWebServerRequest* request) {
         uint32_t afterIndex = 0;
@@ -1905,6 +2619,99 @@ static void setupRoutes(void) {
         sys_log_get_json(afterIndex, json);
         request->send(200, "application/json", json);
     });
+
+    // API: Get persistent logs (WARN/ERROR across reboots)
+    server.on("/api/logs/persistent", HTTP_GET, [](AsyncWebServerRequest* request) {
+        String json;
+        sys_log_get_persistent_json(json);
+        request->send(200, "application/json", json);
+    });
+
+    // API: Clear persistent logs
+    server.on("/api/logs/persistent", HTTP_DELETE, [](AsyncWebServerRequest* request) {
+        sys_log_clear_persistent();
+        request->send(200, "application/json", "{\"success\":true}");
+    });
+
+    // OTA firmware update page
+    server.on("/update", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->send(200, "text/html",
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Firmware Update</title>"
+            "<style>"
+            "body{font-family:-apple-system,system-ui,sans-serif;background:#1a1a2e;color:#e0e0e0;margin:0;padding:20px;display:flex;justify-content:center;align-items:center;min-height:100vh}"
+            ".card{background:#16213e;border-radius:16px;padding:32px;max-width:400px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,.3)}"
+            "h2{margin:0 0 8px;color:#fff}p{color:#888;margin:0 0 24px;font-size:14px}"
+            "input[type=file]{display:none}"
+            ".file-label{display:block;padding:16px;border:2px dashed #333;border-radius:12px;text-align:center;cursor:pointer;margin-bottom:16px;transition:.2s}"
+            ".file-label:hover{border-color:#4fc3f7;color:#4fc3f7}"
+            ".file-label.has-file{border-color:#4fc3f7;color:#4fc3f7}"
+            "button{width:100%;padding:14px;background:#4fc3f7;color:#000;border:none;border-radius:12px;font-size:16px;font-weight:600;cursor:pointer}"
+            "button:disabled{background:#333;color:#666;cursor:not-allowed}"
+            ".progress{display:none;margin-top:16px}.bar-bg{background:#333;border-radius:8px;height:8px;overflow:hidden}"
+            ".bar{background:#4fc3f7;height:100%;width:0;border-radius:8px;transition:width .3s}"
+            ".status{text-align:center;margin-top:12px;font-size:14px;color:#888}"
+            ".back{display:inline-block;margin-bottom:16px;color:#4fc3f7;text-decoration:none;font-size:14px}"
+            "</style></head><body><div class='card'>"
+            "<a class='back' href='/'>&#8592; Back</a>"
+            "<h2>Firmware Update</h2><p>Upload a .bin firmware file to update the device.</p>"
+            "<form id='f' method='POST' action='/update' enctype='multipart/form-data'>"
+            "<label class='file-label' id='fl'>Choose firmware file (.bin)"
+            "<input type='file' name='update' id='fi' accept='.bin'>"
+            "</label>"
+            "<button type='submit' id='btn' disabled>Upload &amp; Install</button>"
+            "</form>"
+            "<div class='progress' id='prog'><div class='bar-bg'><div class='bar' id='bar'></div></div><div class='status' id='st'>Uploading...</div></div>"
+            "<script>"
+            "var fi=document.getElementById('fi'),fl=document.getElementById('fl'),btn=document.getElementById('btn'),prog=document.getElementById('prog'),bar=document.getElementById('bar'),st=document.getElementById('st');"
+            "fi.onchange=function(){var n=this.files[0]?this.files[0].name:'';fl.textContent=n||'Choose firmware file (.bin)';fl.classList.toggle('has-file',!!n);btn.disabled=!n;};"
+            "document.getElementById('f').onsubmit=function(e){e.preventDefault();var f=fi.files[0];if(!f)return;"
+            "var fd=new FormData();fd.append('update',f);"
+            "var x=new XMLHttpRequest();"
+            "prog.style.display='block';btn.disabled=true;"
+            "x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';st.textContent='Uploading... '+p+'%'}};"
+            "x.onload=function(){if(x.status==200){st.textContent='Update successful! Restarting...';bar.style.width='100%';setTimeout(function(){window.location='/'},10000)}else{st.textContent='Update failed: '+(x.responseText||'Unknown error');btn.disabled=false}};"
+            "x.onerror=function(){st.textContent='Upload failed - connection error';btn.disabled=false;};"
+            "x.open('POST','/update');x.send(fd);};"
+            "</script></div></body></html>"
+        );
+    });
+
+    // OTA firmware upload handler
+    server.on("/update", HTTP_POST,
+        // Response handler (called after upload completes)
+        [](AsyncWebServerRequest* request) {
+            bool success = !Update.hasError();
+            request->send(success ? 200 : 500, "text/plain",
+                success ? "Update successful! Restarting..." : "Update failed!");
+            if (success) {
+                sys_log(LOG_INFO, "OTA update successful, restarting...");
+                delay(1000);
+                ESP.restart();
+            }
+        },
+        // Upload handler (called for each chunk)
+        [](AsyncWebServerRequest* request, const String& filename, size_t index, uint8_t* data, size_t len, bool final) {
+            if (index == 0) {
+                sys_log(LOG_INFO, "OTA update starting: %s", filename.c_str());
+                if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+                    sys_log(LOG_ERROR, "OTA begin failed: %s", Update.errorString());
+                }
+            }
+            if (Update.isRunning()) {
+                if (Update.write(data, len) != len) {
+                    sys_log(LOG_ERROR, "OTA write failed: %s", Update.errorString());
+                }
+            }
+            if (final) {
+                if (Update.end(true)) {
+                    sys_log(LOG_INFO, "OTA update complete: %u bytes", index + len);
+                } else {
+                    sys_log(LOG_ERROR, "OTA end failed: %s", Update.errorString());
+                }
+            }
+        }
+    );
 
     // Captive portal detection endpoints - respond with redirect to our page
     // Android
@@ -1938,7 +2745,10 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
 
     doc["temperature"] = temperature_get_cached();
     float ambTemp = temperature_get_ambient();
-    if (!isnan(ambTemp)) doc["ambientTemp"] = ambTemp;
+    if (!isnan(ambTemp)) {
+        doc["ambientTemp"] = ambTemp;
+        doc["ambientEma"] = pid_get_ambient_ema();
+    }
     doc["target"] = pid_get_setpoint();
     doc["mode"] = (int)currentMode;
 
@@ -2053,11 +2863,14 @@ static void handleSetMode(AsyncWebServerRequest* request, uint8_t* data, size_t 
         if (newMode == MODE_ON && currentMode == MODE_OFF) {
             lastActivityTime = millis();  // Ping: starting session counts as activity
             bool preWarm = doc["preWarm"] | false;
+            bool inBed = doc["inBed"] | false;
             custom_profile_start_session(preWarm);
-            // Pre-warm = bed unoccupied; no pre-warm = user already in bed
-            if (!preWarm) pid_set_occupied(true);
+            pid_set_occupied(inBed);
+            session_mark_start();
             sys_log(LOG_INFO, "Session started - 12h auto-shutoff active");
         } else if (newMode == MODE_OFF) {
+            // Save session before stopping
+            session_save();
             // Stopping session = IMMEDIATE shutoff (no lingering heat)
             lastActivityTime = 0;  // Clear activity to prevent restart
             actuators_enable(false);
@@ -2360,41 +3173,124 @@ static void handleFactoryReset(AsyncWebServerRequest* request) {
     ESP.restart();
 }
 
-static void handleGetHistory(AsyncWebServerRequest* request) {
-    size_t count = temp_history_get_count();
+// Chunked history response state — avoids building a 150KB+ String on heap.
+// Instead, streams JSON in ~1KB chunks using the AsyncWebServer chunked API.
+struct HistoryChunkState {
+    size_t tempCount;
+    size_t tempIndex;
+    size_t ambientCount;
+    size_t ambientIndex;
+    uint8_t phase;  // 0=header, 1=temp entries, 2=ambient header, 3=ambient entries, 4=done
+};
 
-    // Build response in chunks to avoid huge single allocation
-    // Each chunk ~4KB, entries ~30 bytes each = ~130 entries per chunk
-    const size_t CHUNK = 128;
-    String response;
-    response.reserve(CHUNK * 35 + 60);
-    response = "{\"intervalMs\":";
-    response += TEMP_HISTORY_INTERVAL_MS;
-    response += ",\"data\":[";
+static size_t historyChunkCallback(uint8_t* buffer, size_t maxLen, size_t index) {
+    // The state is stored in a static — only one history request at a time
+    static HistoryChunkState st;
+    char* buf = (char*)buffer;
+    size_t written = 0;
 
-    TempHistoryEntry entry;
-    for (size_t i = 0; i < count; i++) {
-        if (temp_history_get_entry(i, &entry)) {
-            if (i > 0) response += ',';
-            response += "{\"t\":";
-            if (isnan(entry.temperature)) {
-                response += "null";
-            } else {
-                response += String(entry.temperature, 1);
-            }
-            response += ",\"g\":";
-            response += String(entry.target, 1);
-            int peltierPct = (int)(entry.peltierDuty * 100.0f / 255.0f + 0.5f);
-            if (entry.peltierMode == 2) peltierPct = -peltierPct;
-            else if (entry.peltierMode == 0) peltierPct = 0;
-            response += ",\"p\":";
-            response += peltierPct;
-            response += '}';
-        }
+    if (index == 0) {
+        st.tempCount = temp_history_get_count();
+        st.tempIndex = 0;
+        st.ambientCount = ambient_history_get_count();
+        st.ambientIndex = 0;
+        st.phase = 0;
     }
 
-    response += "]}";
-    request->send(200, "application/json", response);
+    // Phase 0: JSON header
+    if (st.phase == 0) {
+        int n = snprintf(buf + written, maxLen - written,
+                         "{\"intervalMs\":%d,\"data\":[", TEMP_HISTORY_INTERVAL_MS);
+        written += n;
+        st.phase = 1;
+    }
+
+    // Phase 1: temperature entries
+    while (st.phase == 1 && st.tempIndex < st.tempCount && (maxLen - written) > 80) {
+        TempHistoryEntry entry;
+        if (!temp_history_get_entry(st.tempIndex, &entry)) {
+            st.tempIndex++;
+            continue;
+        }
+        int pct = (int)(entry.peltierDuty * 100.0f / 255.0f + 0.5f);
+        if (entry.peltierMode == 2) pct = -pct;
+        else if (entry.peltierMode == 0) pct = 0;
+
+        int n;
+        if (isnan(entry.temperature)) {
+            if (!isnan(entry.ambient)) {
+                n = snprintf(buf + written, maxLen - written,
+                    "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
+                    st.tempIndex > 0 ? "," : "", entry.target, pct, entry.occupied, entry.ambient);
+            } else {
+                n = snprintf(buf + written, maxLen - written,
+                    "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d}",
+                    st.tempIndex > 0 ? "," : "", entry.target, pct, entry.occupied);
+            }
+        } else if (!isnan(entry.ambient)) {
+            n = snprintf(buf + written, maxLen - written,
+                "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
+                st.tempIndex > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied, entry.ambient);
+        } else {
+            n = snprintf(buf + written, maxLen - written,
+                "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d}",
+                st.tempIndex > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied);
+        }
+        written += n;
+        st.tempIndex++;
+    }
+    if (st.tempIndex >= st.tempCount && st.phase == 1) {
+        st.phase = 2;
+    }
+
+    // Phase 2: ambient header
+    if (st.phase == 2 && (maxLen - written) > 60) {
+        int n = snprintf(buf + written, maxLen - written,
+                         "],\"ambientIntervalMs\":%d,\"ambient\":[", AMBIENT_HISTORY_INTERVAL_MS);
+        written += n;
+        st.phase = 3;
+    }
+
+    // Phase 3: ambient entries
+    while (st.phase == 3 && st.ambientIndex < st.ambientCount && (maxLen - written) > 20) {
+        float ambTemp;
+        if (ambient_history_get_entry(st.ambientIndex, &ambTemp)) {
+            int n;
+            if (isnan(ambTemp)) {
+                n = snprintf(buf + written, maxLen - written,
+                    "%snull", st.ambientIndex > 0 ? "," : "");
+            } else {
+                n = snprintf(buf + written, maxLen - written,
+                    "%s%.1f", st.ambientIndex > 0 ? "," : "", ambTemp);
+            }
+            written += n;
+        }
+        st.ambientIndex++;
+    }
+    if (st.ambientIndex >= st.ambientCount && st.phase == 3) {
+        st.phase = 4;
+    }
+
+    // Phase 4: closing
+    if (st.phase == 4 && (maxLen - written) > 3) {
+        memcpy(buf + written, "]}", 2);
+        written += 2;
+        st.phase = 5;
+    }
+
+    // Phase 5: done
+    if (st.phase == 5) {
+        return written;  // final chunk
+    }
+
+    // Return 0 only when truly done (phase 5 with written=0)
+    return written;
+}
+
+static void handleGetHistory(AsyncWebServerRequest* request) {
+    AsyncWebServerResponse* response = request->beginChunkedResponse(
+        "application/json", historyChunkCallback);
+    request->send(response);
 }
 
 static void handleGetProfile(AsyncWebServerRequest* request) {
