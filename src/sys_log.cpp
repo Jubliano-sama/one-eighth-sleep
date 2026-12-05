@@ -1,283 +1,221 @@
 #include "sys_log.h"
-#include <stdarg.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <SPIFFS.h>
+#include <algorithm>
+#include <esp_crc.h>
+#include <mutex>
+#include <stdarg.h>
+#include <time.h>
 
-static LogEntry logBuffer[LOG_BUFFER_SIZE];
-static uint32_t logHead = 0;      // Next write position in ring buffer
-static uint32_t logTotalCount = 0; // Total entries ever written (monotonic)
-static SemaphoreHandle_t logMutex = NULL;
+namespace {
+LogEntry live[LOG_BUFFER_SIZE];
+uint32_t total = 0;
+std::mutex liveLock, fileLock;
 
-// Persistent log ring buffer (WARN/ERROR only, survives reboots)
-static const char* PERSIST_LOG_FILE = "/sys_log.bin";
-static const uint32_t PERSIST_MAGIC = 0x504C4F47;  // "PLOG"
+constexpr size_t capacity = PERSIST_LOG_MAX_ENTRIES;
+constexpr char journalPath[] = "/events.bin";
+constexpr char legacyPath[] = "/sys_log.bin";
+bool mounted;
+uint32_t bootId, newest;
+const char* storageError;
 
-// Header: [magic:4][count:4][head:4]
-// Entries: [boot_id:2][timestamp:4][level:1][msg:LOG_MSG_MAX_LEN]
-typedef struct __attribute__((packed)) {
-    uint16_t bootId;
-    uint32_t timestamp;
-    uint8_t  level;
-    char     message[LOG_MSG_MAX_LEN];
-} PersistLogEntry;
+// Each slot commits independently. A torn write cannot invalidate the other slots.
+struct DiskEntry {
+    uint32_t seq, boot, ms, epoch;
+    char message[LOG_MSG_MAX_LEN];
+    uint8_t level;
+    uint8_t reserved[3];
+    uint32_t checksum;
+};
+static_assert(sizeof(DiskEntry) == 104, "Persistent event format changed");
+DiskEntry lastSaved{};
 
-static uint16_t currentBootId = 0;
-static bool persistReady = false;
+struct __attribute__((packed)) LegacyEntry {
+    uint16_t boot;
+    uint32_t ms;
+    uint8_t level;
+    char message[LOG_MSG_MAX_LEN];
+};
+struct LegacyHeader { uint32_t magic, count, head; };
 
-// Forward declarations
-static void persist_append(uint8_t level, const char* msg);
+size_t slotFor(uint32_t seq) { return (seq - 1) % capacity; }
 
-void sys_log_init(void) {
-    logMutex = xSemaphoreCreateMutex();
-    memset(logBuffer, 0, sizeof(logBuffer));
+uint32_t checksum(const DiskEntry& entry) {
+    return esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&entry), offsetof(DiskEntry, checksum));
 }
 
-void sys_log(uint8_t level, const char* fmt, ...) {
-    char buf[LOG_MSG_MAX_LEN];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-
-    // Always print to serial
-    const char* levelStr = level == LOG_ERROR ? "ERR" : (level == LOG_WARN ? "WRN" : "INF");
-    Serial.printf("[%s] %s\n", levelStr, buf);
-
-    // Write to ring buffer
-    if (logMutex && xSemaphoreTake(logMutex, pdMS_TO_TICKS(50))) {
-        LogEntry& entry = logBuffer[logHead % LOG_BUFFER_SIZE];
-        entry.timestamp = millis();
-        entry.level = level;
-        strncpy(entry.message, buf, LOG_MSG_MAX_LEN - 1);
-        entry.message[LOG_MSG_MAX_LEN - 1] = '\0';
-        logHead = (logHead + 1) % LOG_BUFFER_SIZE;
-        logTotalCount++;
-        xSemaphoreGive(logMutex);
-    }
-
-    // Persist WARN and ERROR to flash
-    if (persistReady && level >= PERSIST_LOG_MIN_LEVEL) {
-        persist_append(level, buf);
-    }
+bool readEntry(File& file, size_t slot, DiskEntry& entry) {
+    return file.seek(slot * sizeof(entry)) &&
+           file.read(reinterpret_cast<uint8_t*>(&entry), sizeof(entry)) == sizeof(entry) &&
+           entry.seq && slotFor(entry.seq) == slot && entry.level <= LOG_ERROR &&
+           entry.message[sizeof(entry.message) - 1] == 0 && entry.checksum == checksum(entry);
 }
 
-uint32_t sys_log_get_count(void) {
-    return logTotalCount;
-}
+void appendLocked(const LogEntry& source) {
+    // A repeating fault still appears in the live log at full rate.
+    if (source.level >= LOG_WARN && lastSaved.seq && lastSaved.level == source.level &&
+        uint32_t(source.timestamp - lastSaved.ms) < 60000 &&
+        strcmp(source.message, lastSaved.message) == 0) return;
 
-uint32_t sys_log_get_json(uint32_t afterIndex, String& out, uint16_t limit) {
-    out = "{\"logs\":[";
-
-    if (!logMutex || !xSemaphoreTake(logMutex, pdMS_TO_TICKS(100))) {
-        out += "],\"next\":0}";
-        return 0;
-    }
-
-    uint32_t totalCount = logTotalCount;
-    uint32_t available = LOG_BUFFER_SIZE < totalCount ? LOG_BUFFER_SIZE : totalCount;
-
-    // Calculate the oldest available index
-    uint32_t oldestIndex = totalCount > LOG_BUFFER_SIZE ? totalCount - LOG_BUFFER_SIZE : 0;
-
-    // If afterIndex is before oldest available, start from oldest
-    uint32_t startIndex = afterIndex > oldestIndex ? afterIndex : oldestIndex;
-
-    uint16_t written = 0;
-    for (uint32_t i = startIndex; i < totalCount && written < limit; i++) {
-        uint32_t bufIdx = i % LOG_BUFFER_SIZE;
-        const LogEntry& entry = logBuffer[bufIdx];
-
-        if (written > 0) out += ',';
-        out += "{\"t\":";
-        out += String(entry.timestamp);
-        out += ",\"l\":";
-        out += String(entry.level);
-        out += ",\"m\":\"";
-        // Escape quotes and backslashes in message
-        for (const char* p = entry.message; *p; p++) {
-            if (*p == '"') out += "\\\"";
-            else if (*p == '\\') out += "\\\\";
-            else if (*p == '\n') out += "\\n";
-            else out += *p;
-        }
-        out += "\"}";
-        written++;
-    }
-
-    xSemaphoreGive(logMutex);
-
-    out += "],\"next\":";
-    out += String(totalCount);
-    out += '}';
-
-    return totalCount;
-}
-
-// --- Persistent log implementation ---
-
-// Read header from file, returns true if valid
-static bool persist_read_header(File& f, uint32_t& count, uint32_t& head) {
-    uint32_t magic = 0;
-    if (f.read((uint8_t*)&magic, 4) != 4 || magic != PERSIST_MAGIC) return false;
-    if (f.read((uint8_t*)&count, 4) != 4) return false;
-    if (f.read((uint8_t*)&head, 4) != 4) return false;
-    return count <= PERSIST_LOG_MAX_ENTRIES && head < PERSIST_LOG_MAX_ENTRIES;
-}
-
-static void persist_append(uint8_t level, const char* msg) {
-    uint32_t count = 0, head = 0;
-    const size_t headerSize = 12;  // magic + count + head
-    const size_t entrySize = sizeof(PersistLogEntry);
-    const size_t fileSize = headerSize + PERSIST_LOG_MAX_ENTRIES * entrySize;
-
-    // Open for read+write if exists, otherwise create
-    bool fileExists = SPIFFS.exists(PERSIST_LOG_FILE);
-    File f = SPIFFS.open(PERSIST_LOG_FILE, fileExists ? "r+" : "w");
-    if (!f) return;
-
-    if (fileExists) {
-        if (!persist_read_header(f, count, head)) {
-            // Corrupted, recreate
-            f.close();
-            f = SPIFFS.open(PERSIST_LOG_FILE, "w");
-            if (!f) return;
-            count = 0;
-            head = 0;
+    DiskEntry entry{};
+    entry.seq = newest + 1;
+    entry.boot = bootId;
+    entry.ms = source.timestamp;
+    time_t now = time(nullptr);
+    if (now >= 1609459200) entry.epoch = uint32_t(now) - uint32_t(millis() - entry.ms) / 1000;
+    entry.level = source.level;
+    memcpy(entry.message, source.message, sizeof(entry.message));
+    entry.checksum = checksum(entry);
+    File file = SPIFFS.open(journalPath, SPIFFS.exists(journalPath) ? "r+" : "w+");
+    size_t slot = slotFor(entry.seq);
+    if (file && file.seek(slot * sizeof(entry)) &&
+        file.write(reinterpret_cast<const uint8_t*>(&entry), sizeof(entry)) == sizeof(entry)) {
+        file.flush();
+        DiskEntry check;
+        if (readEntry(file, slot, check) && check.seq == entry.seq && check.checksum == entry.checksum) {
+            newest = entry.seq;
+            lastSaved = entry;
+            storageError = nullptr;
+            return;
         }
     }
+    storageError = "Could not write a persistent event";
+}
 
-    // If new file or recreated, write full file with zeroed entries
-    if (!fileExists || f.size() < fileSize) {
-        f.close();
-        f = SPIFFS.open(PERSIST_LOG_FILE, "w");
-        if (!f) return;
-        // Write header
-        f.write((uint8_t*)&PERSIST_MAGIC, 4);
-        f.write((uint8_t*)&count, 4);
-        f.write((uint8_t*)&head, 4);
-        // Write zeroed entries
-        PersistLogEntry empty;
-        memset(&empty, 0, sizeof(empty));
-        for (uint32_t i = 0; i < PERSIST_LOG_MAX_ENTRIES; i++) {
-            f.write((uint8_t*)&empty, entrySize);
-        }
-        f.close();
-        f = SPIFFS.open(PERSIST_LOG_FILE, "r+");
-        if (!f) return;
-    }
-
-    // Build entry
-    PersistLogEntry entry;
-    entry.bootId = currentBootId;
+void logMessage(uint8_t level, bool persist, const char* fmt, va_list args) {
+    LogEntry entry{};
     entry.timestamp = millis();
     entry.level = level;
-    strncpy(entry.message, msg, LOG_MSG_MAX_LEN - 1);
-    entry.message[LOG_MSG_MAX_LEN - 1] = '\0';
-
-    // Write entry at head position
-    f.seek(headerSize + head * entrySize);
-    f.write((uint8_t*)&entry, entrySize);
-
-    // Update header
-    head = (head + 1) % PERSIST_LOG_MAX_ENTRIES;
-    if (count < PERSIST_LOG_MAX_ENTRIES) count++;
-    f.seek(0);
-    f.write((uint8_t*)&PERSIST_MAGIC, 4);
-    f.write((uint8_t*)&count, 4);
-    f.write((uint8_t*)&head, 4);
-
-    f.close();
+    vsnprintf(entry.message, sizeof(entry.message), fmt, args);
+    Serial.printf("[%s] %s\n", level == LOG_ERROR ? "ERR" : level == LOG_WARN ? "WRN" : "INF", entry.message);
+    {
+        std::lock_guard<std::mutex> guard(liveLock);
+        live[total % LOG_BUFFER_SIZE] = entry;
+        ++total;
+    }
+    if (persist) {
+        std::lock_guard<std::mutex> guard(fileLock);
+        if (mounted) appendLocked(entry);
+    }
 }
 
-void sys_log_load_persistent(void) {
-    // Assign a new boot ID based on the highest seen + 1
-    if (SPIFFS.exists(PERSIST_LOG_FILE)) {
-        File f = SPIFFS.open(PERSIST_LOG_FILE, "r");
-        if (f) {
-            uint32_t count = 0, head = 0;
-            if (persist_read_header(f, count, head)) {
-                uint16_t maxBoot = 0;
-                PersistLogEntry entry;
-                for (uint32_t i = 0; i < count; i++) {
-                    size_t pos;
-                    if (count < PERSIST_LOG_MAX_ENTRIES) {
-                        pos = i;
-                    } else {
-                        pos = (head + i) % PERSIST_LOG_MAX_ENTRIES;
-                    }
-                    f.seek(12 + pos * sizeof(PersistLogEntry));
-                    if (f.read((uint8_t*)&entry, sizeof(entry)) == sizeof(entry)) {
-                        if (entry.bootId > maxBoot) maxBoot = entry.bootId;
-                    }
-                }
-                currentBootId = maxBoot + 1;
-                Serial.printf("[INF] Persistent log: %d entries from %d boots, new boot #%d\n",
-                              count, maxBoot + 1, currentBootId);
-            }
-            f.close();
-        }
-    }
-    persistReady = true;
+void addRow(JsonObject row, uint32_t ms, uint8_t level, char* message) {
+    row["t"] = ms;
+    row["l"] = level;
+    row["m"] = message;
 }
 
-void sys_log_get_persistent_json(String& out) {
-    out = "[";
-
-    if (!SPIFFS.exists(PERSIST_LOG_FILE)) {
-        out += "]";
-        return;
-    }
-
-    File f = SPIFFS.open(PERSIST_LOG_FILE, "r");
-    if (!f) {
-        out += "]";
-        return;
-    }
-
-    uint32_t count = 0, head = 0;
-    if (!persist_read_header(f, count, head)) {
-        f.close();
-        out += "]";
-        return;
-    }
-
-    PersistLogEntry entry;
-    bool first = true;
-    for (uint32_t i = 0; i < count; i++) {
-        size_t pos;
-        if (count < PERSIST_LOG_MAX_ENTRIES) {
-            pos = i;
-        } else {
-            pos = (head + i) % PERSIST_LOG_MAX_ENTRIES;
+const char* addLegacy(JsonArray rows, size_t limit) {
+    if (!limit || !SPIFFS.exists(legacyPath)) return nullptr;
+    File file = SPIFFS.open(legacyPath, "r");
+    LegacyHeader header;
+    if (!file || file.read(reinterpret_cast<uint8_t*>(&header), sizeof(header)) != sizeof(header) ||
+        header.magic != 0x504C4F47 || header.count > capacity || header.head >= capacity)
+        return "Could not read the older warning log";
+    size_t count = std::min(limit, size_t(header.count));
+    const char* error = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        size_t slot = (header.head + capacity - count + i) % capacity;
+        LegacyEntry e;
+        if (!file.seek(sizeof(header) + slot * sizeof(e)) ||
+            file.read(reinterpret_cast<uint8_t*>(&e), sizeof(e)) != sizeof(e) ||
+            e.level > LOG_ERROR || !memchr(e.message, 0, sizeof(e.message))) {
+            error = "An incomplete older warning was skipped";
+            continue;
         }
-        f.seek(12 + pos * sizeof(PersistLogEntry));
-        if (f.read((uint8_t*)&entry, sizeof(entry)) != sizeof(entry)) break;
-
-        if (!first) out += ',';
-        first = false;
-        out += "{\"b\":";
-        out += String(entry.bootId);
-        out += ",\"t\":";
-        out += String(entry.timestamp);
-        out += ",\"l\":";
-        out += String(entry.level);
-        out += ",\"m\":\"";
-        for (const char* p = entry.message; *p; p++) {
-            if (*p == '"') out += "\\\"";
-            else if (*p == '\\') out += "\\\\";
-            else if (*p == '\n') out += "\\n";
-            else out += *p;
-        }
-        out += "\"}";
+        auto row = rows.add<JsonObject>();
+        addRow(row, e.ms, e.level, e.message);
+        row["b"] = e.boot;
+        row["legacy"] = true;
     }
+    return error;
+}
+} // namespace
 
-    f.close();
-    out += "]";
+void sys_log(uint8_t level, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    logMessage(level, level >= LOG_WARN, fmt, args);
+    va_end(args);
 }
 
-void sys_log_clear_persistent(void) {
-    if (SPIFFS.exists(PERSIST_LOG_FILE)) {
-        SPIFFS.remove(PERSIST_LOG_FILE);
+void sys_log_event(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    logMessage(LOG_INFO, true, fmt, args);
+    va_end(args);
+}
+
+uint32_t sys_log_get_json(uint32_t after, String& out, uint16_t limit) {
+    JsonDocument doc;
+    auto rows = doc["logs"].to<JsonArray>();
+    uint32_t next;
+    {
+        std::lock_guard<std::mutex> guard(liveLock);
+        uint32_t oldest = total > LOG_BUFFER_SIZE ? total - LOG_BUFFER_SIZE : 0;
+        next = after < oldest || after > total ? oldest : after;
+        for (uint16_t n = 0; next < total && n < limit; ++n, ++next) {
+            auto& e = live[next % LOG_BUFFER_SIZE];
+            addRow(rows.add<JsonObject>(), e.timestamp, e.level, e.message);
+        }
     }
+    doc["boot"] = bootId;
+    doc["next"] = next;
+    out = "";
+    serializeJson(doc, out);
+    return next;
+}
+
+void sys_log_load_persistent(bool ready, uint32_t boot) {
+    // Called at startup before worker tasks or HTTP handlers are created.
+    bootId = boot;
+    if (!ready) { storageError = "Event storage could not be mounted"; return; }
+    if (SPIFFS.exists(journalPath)) {
+        File file = SPIFFS.open(journalPath, "r");
+        if (!file) { storageError = "Event journal could not be opened"; return; }
+        size_t slots = std::min(capacity, file.size() / sizeof(DiskEntry));
+        for (size_t i = 0; i < slots; ++i) {
+            DiskEntry e;
+            if (readEntry(file, i, e) && e.seq > newest) newest = e.seq;
+        }
+    }
+    mounted = true;
+    uint32_t first = total > LOG_BUFFER_SIZE ? total - LOG_BUFFER_SIZE : 0;
+    for (uint32_t i = first; i < total; ++i) {
+        auto& e = live[i % LOG_BUFFER_SIZE];
+        if (e.level >= LOG_WARN) appendLocked(e);
+    }
+}
+
+const char* sys_log_get_persistent(JsonArray rows, bool includeAllLegacy) {
+    std::lock_guard<std::mutex> guard(fileLock);
+    if (!mounted) return storageError;
+    size_t count = std::min(capacity, size_t(newest));
+    // The report keeps the complete pre-upgrade archive available for investigation.
+    const char* error = addLegacy(rows, includeAllLegacy ? capacity : capacity - count);
+    if (!count) return storageError ? storageError : error;
+    File file = SPIFFS.open(journalPath, "r");
+    if (!file) return "Event journal could not be opened";
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t seq = newest - count + 1 + i;
+        DiskEntry e;
+        if (!readEntry(file, slotFor(seq), e) || e.seq != seq) {
+            error = "An incomplete event was skipped";
+            continue;
+        }
+        auto row = rows.add<JsonObject>();
+        addRow(row, e.ms, e.level, e.message);
+        row["b"] = e.boot;
+        if (e.epoch) row["epoch"] = e.epoch;
+    }
+    return storageError ? storageError : error;
+}
+
+bool sys_log_clear_persistent() {
+    std::lock_guard<std::mutex> guard(fileLock);
+    if (!mounted || (SPIFFS.exists(legacyPath) && !SPIFFS.remove(legacyPath)) ||
+        (SPIFFS.exists(journalPath) && !SPIFFS.remove(journalPath))) return false;
+    newest = 0;
+    lastSaved = {};
+    storageError = nullptr;
+    return true;
 }

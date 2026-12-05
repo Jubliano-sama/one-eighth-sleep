@@ -2,6 +2,11 @@
 #include "config.h"
 #include "sys_log.h"
 
+#include <atomic>
+#include <mutex>
+
+static std::mutex actuatorLock;
+static bool tempInhibited = false;
 static ActuatorState state = {
     .peltierMode = PELTIER_OFF,
     .peltierDuty = 0,
@@ -13,7 +18,7 @@ static ActuatorState state = {
 };
 
 // Tachometer pulse counting
-static volatile uint32_t tachPulseCount = 0;
+static std::atomic<uint32_t> tachPulseCount{0};
 static uint32_t lastTachUpdate = 0;
 static uint16_t currentRpm = 0;
 
@@ -30,12 +35,20 @@ static uint32_t pumpRunoffMs = PUMP_RUNOFF_MS;
 static uint32_t runoffStartTime = 0;
 static bool inRunoff = false;
 
+static void stop_pwm_locked() {
+    ledcWrite(PWM_CH_RPWM, 0);
+    ledcWrite(PWM_CH_LPWM, 0);
+    state.peltierMode = PELTIER_OFF;
+    state.peltierDuty = 0;
+}
+
 // Interrupt handler for tachometer
 static void IRAM_ATTR tachISR() {
-    tachPulseCount++;
+    tachPulseCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 void actuators_init(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     // Disable H-bridge FIRST to prevent shoot-through during PWM setup
     pinMode(PIN_PELTIER_R_EN, OUTPUT);
     pinMode(PIN_PELTIER_L_EN, OUTPUT);
@@ -51,10 +64,6 @@ void actuators_init(void) {
     ledcAttachPin(PIN_PELTIER_LPWM, PWM_CH_LPWM);
     ledcWrite(PWM_CH_LPWM, 0);
 
-    // Now safe to enable H-bridge - both PWM outputs are confirmed zero
-    digitalWrite(PIN_PELTIER_R_EN, HIGH);
-    digitalWrite(PIN_PELTIER_L_EN, HIGH);
-
     // Configure cooling system (Fan + Pump) as digital output
     pinMode(PIN_COOLING_SYSTEM, OUTPUT);
     digitalWrite(PIN_COOLING_SYSTEM, LOW);
@@ -68,44 +77,49 @@ void actuators_init(void) {
     digitalWrite(PIN_STATUS_LED, LOW);
 
     lastTachUpdate = millis();
-
-    sys_log(LOG_INFO, "Actuators initialized");
 }
 
 void actuators_enable(bool enable) {
+    std::unique_lock<std::mutex> guard(actuatorLock);
+    if (enable && (tempInhibited || (state.pumpFailed && !pumpSafetyBypassed))) return;
     bool wasEnabled = state.enabled;
     state.enabled = enable;
 
     if (enable) {
+        digitalWrite(PIN_PELTIER_R_EN, HIGH);
+        digitalWrite(PIN_PELTIER_L_EN, HIGH);
         // Cancel any pending runoff since we're active again
         if (inRunoff) {
             inRunoff = false;
             digitalWrite(PIN_COOLING_SYSTEM, HIGH);
         }
+        guard.unlock();
         if (!wasEnabled) sys_log(LOG_INFO, "Actuators enabled");
     } else {
+        digitalWrite(PIN_PELTIER_R_EN, LOW);
+        digitalWrite(PIN_PELTIER_L_EN, LOW);
         // Stop Peltier PWM immediately
-        ledcWrite(PWM_CH_RPWM, 0);
-        ledcWrite(PWM_CH_LPWM, 0);
-        state.peltierMode = PELTIER_OFF;
-        state.peltierDuty = 0;
+        stop_pwm_locked();
 
         // Start pump/fan runoff if they were running (ramp down over 30s)
-        if (wasEnabled && state.pumpOn && !inRunoff) {
+        bool startRunoff = wasEnabled && state.pumpOn && !inRunoff;
+        if (startRunoff) {
             inRunoff = true;
             runoffStartTime = millis();
-            sys_log(LOG_INFO, "Pump runoff started (30s ramp-down)");
         } else if (!state.pumpOn) {
             digitalWrite(PIN_COOLING_SYSTEM, LOW);
             state.fanOn = false;
             state.pumpOn = false;
         }
 
+        guard.unlock();
+        if (startRunoff) sys_log(LOG_INFO, "Pump runoff started");
         if (wasEnabled) sys_log(LOG_INFO, "Actuators disabled");
     }
 }
 
 void actuators_update_runoff(void) {
+    std::unique_lock<std::mutex> guard(actuatorLock);
     if (!inRunoff) return;
 
     uint32_t elapsed = millis() - runoffStartTime;
@@ -116,15 +130,29 @@ void actuators_update_runoff(void) {
             digitalWrite(PIN_COOLING_SYSTEM, LOW);
             state.fanOn = false;
             state.pumpOn = false;
+            guard.unlock();
             sys_log(LOG_INFO, "Pump runoff complete");
         }
     }
 }
 
+static bool flow_locked() {
+    return state.pumpOn && (pumpSafetyBypassed ||
+        (currentRpm >= PUMP_RPM_MIN && uint32_t(millis() - lastTachUpdate) <= 3000));
+}
+
+bool pump_flow_permitted() {
+    std::lock_guard<std::mutex> guard(actuatorLock);
+    return flow_locked();
+}
+
 void peltier_set_power(int16_t power) {
-    if (!state.enabled || (state.pumpFailed && !pumpSafetyBypassed)) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
+    if (tempInhibited || !state.enabled || (state.pumpFailed && !pumpSafetyBypassed)) {
         return;
     }
+
+    if (!flow_locked()) power = 0;
 
     // Clamp power to valid range
     if (power > 255) power = 255;
@@ -153,36 +181,45 @@ void peltier_set_power(int16_t power) {
 }
 
 void pump_set(bool on) {
-    if (!state.enabled && on) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
+    if (on && (tempInhibited || (state.pumpFailed && !pumpSafetyBypassed))) {
         return;
     }
 
     if (on && !state.pumpOn) {
         // Starting cooling system - record start time for grace period
-        pumpStartTime = millis();
+        pumpStartTime = lastTachUpdate = millis();
+        currentRpm = state.pumpRpm = 0;
+        tachPulseCount.exchange(0);
         pumpFailStartTime = 0;  // Reset failure timer
     }
 
+    if (!on) {
+        stop_pwm_locked();
+    }
     state.pumpOn = on;
     state.fanOn = on; // Sync fan state
     digitalWrite(PIN_COOLING_SYSTEM, on ? HIGH : LOW);
 }
 
 void actuators_update_tach(void) {
+    std::unique_lock<std::mutex> guard(actuatorLock);
+    bool failed = false;
     uint32_t now = millis();
     uint32_t elapsed = now - lastTachUpdate;
 
     if (elapsed >= TACH_UPDATE_INTERVAL_MS) {
         // Read and reset pulse count atomically
-        noInterrupts();
-        uint32_t pulses = tachPulseCount;
-        tachPulseCount = 0;
-        interrupts();
+        uint32_t pulses = tachPulseCount.exchange(0, std::memory_order_relaxed);
 
         // Calculate RPM: (pulses / elapsed_seconds) * 60 / pulses_per_rev
         // = (pulses * 60000) / (elapsed_ms * pulses_per_rev)
-        currentRpm = (uint16_t)((pulses * 60000UL) / (elapsed * TACH_PULSES_PER_REV));
+        uint64_t rpm = uint64_t(pulses) * 60000 / (uint64_t(elapsed) * TACH_PULSES_PER_REV);
+        currentRpm = elapsed <= 3000 && rpm <= UINT16_MAX ? uint16_t(rpm) : 0;
         state.pumpRpm = currentRpm;
+        if (!pumpSafetyBypassed && currentRpm < PUMP_RPM_MIN && state.peltierDuty) {
+            stop_pwm_locked();
+        }
 
         // Pump failure detection (skip if safety bypassed)
         if (state.pumpOn && !state.pumpFailed && !pumpSafetyBypassed) {
@@ -196,11 +233,13 @@ void actuators_update_tach(void) {
                 } else if ((now - pumpFailStartTime) > PUMP_FAIL_TIMEOUT_MS) {
                     // Pump has failed - disable Peltier immediately
                     state.pumpFailed = true;
-                    sys_log(LOG_ERROR, "Pump failure detected - disabling Peltier");
-                    ledcWrite(PWM_CH_RPWM, 0);
-                    ledcWrite(PWM_CH_LPWM, 0);
-                    state.peltierMode = PELTIER_OFF;
-                    state.peltierDuty = 0;
+                    failed = true;
+                    state.enabled = false;
+                    digitalWrite(PIN_PELTIER_R_EN, LOW);
+                    digitalWrite(PIN_PELTIER_L_EN, LOW);
+                    inRunoff = true;
+                    runoffStartTime = now;
+                    stop_pwm_locked();
                 }
             } else {
                 // Pump is running, reset failure timer
@@ -210,50 +249,66 @@ void actuators_update_tach(void) {
 
         lastTachUpdate = now;
     }
+    guard.unlock();
+    if (failed) sys_log(LOG_ERROR, "Pump failure detected - disabling Peltier");
 }
 
 uint16_t pump_get_rpm(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return currentRpm;
 }
 
 bool pump_is_running(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return currentRpm >= PUMP_RPM_MIN;
 }
 
 bool pump_has_failed(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return state.pumpFailed;
 }
 
 void pump_clear_failure(void) {
+    std::unique_lock<std::mutex> guard(actuatorLock);
     state.pumpFailed = false;
     pumpFailStartTime = 0;
+    guard.unlock();
     sys_log(LOG_INFO, "Pump failure cleared");
 }
 
 void pump_safety_set_bypass(bool bypass) {
+    std::unique_lock<std::mutex> guard(actuatorLock);
     pumpSafetyBypassed = bypass;
+    if (!flow_locked()) stop_pwm_locked();
     if (bypass) {
         // Clear any existing failure when bypassing
         state.pumpFailed = false;
         pumpFailStartTime = 0;
+        guard.unlock();
         sys_log(LOG_INFO, "Pump safety bypassed");
     } else {
+        guard.unlock();
         sys_log(LOG_INFO, "Pump safety re-enabled");
     }
 }
 
 bool pump_safety_get_bypass(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return pumpSafetyBypassed;
 }
 
 ActuatorState actuators_get_state(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return state;
 }
 
 void actuators_emergency_stop(void) {
-    sys_log(LOG_ERROR, "Emergency stop activated");
+    std::lock_guard<std::mutex> guard(actuatorLock);
+    tempInhibited = true;
 
     // Immediately disable everything
+    digitalWrite(PIN_PELTIER_R_EN, LOW);
+    digitalWrite(PIN_PELTIER_L_EN, LOW);
     ledcWrite(PWM_CH_RPWM, 0);
     ledcWrite(PWM_CH_LPWM, 0);
     digitalWrite(PIN_COOLING_SYSTEM, LOW);
@@ -266,27 +321,39 @@ void actuators_emergency_stop(void) {
     state.pumpOn = false;
 }
 
+void actuators_clear_temp_inhibit(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
+    tempInhibited = false;
+}
+
 void peltier_set_swapped(bool swapped) {
+    std::unique_lock<std::mutex> guard(actuatorLock);
     peltierSwapped = swapped;
+    guard.unlock();
     sys_log(LOG_INFO, "Peltier polarity %s", swapped ? "swapped" : "normal");
 }
 
 void actuators_set_runoff_ms(uint32_t ms) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     pumpRunoffMs = ms;
 }
 
 uint32_t actuators_get_runoff_ms(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return pumpRunoffMs;
 }
 
 bool peltier_get_swapped(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     return peltierSwapped;
 }
 
 void status_led_set(bool on) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     digitalWrite(PIN_STATUS_LED, on ? HIGH : LOW);
 }
 
 void status_led_toggle(void) {
+    std::lock_guard<std::mutex> guard(actuatorLock);
     digitalWrite(PIN_STATUS_LED, !digitalRead(PIN_STATUS_LED));
 }

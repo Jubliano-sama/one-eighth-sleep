@@ -4,6 +4,7 @@
 #include <Arduino.h>
 
 // Initialize web server
+void web_server_loop();
 void web_server_init(void);
 
 // Start the server (call after WiFi is connected)

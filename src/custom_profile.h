@@ -9,9 +9,11 @@ void custom_profile_init(void);
 
 // Update the profile (called periodically)
 void custom_profile_loop(void);
+int32_t custom_profile_get_elapsed_minutes();
 
 // Set/get profile configuration (by index, 0-4)
-void custom_profile_set(const CustomProfile* profile, uint8_t index);
+bool custom_profile_points_valid(const CustomProfile& cfg);
+bool custom_profile_set(const CustomProfile* profile, uint8_t index);
 void custom_profile_get(CustomProfile* profile, uint8_t index);
 
 // Get/set active profile index
@@ -21,7 +23,8 @@ uint8_t custom_profile_get_active(void);
 // Start a sleep session. If preWarm=true, system heats/cools to first
 // profile point before starting the elapsed timer. PID state persists
 // through the transition so there's no oscillation.
-void custom_profile_start_session(bool preWarm);
+void custom_profile_start_session(bool useProfile, bool preWarm, uint16_t wakeMinutes, uint32_t elapsedMs, int32_t offsetSec = 0);
+void custom_profile_stop_session();
 
 // End pre-warm phase and start the profile elapsed timer.
 // Called when user presses "I'm in bed" button.

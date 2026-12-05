@@ -1,3 +1,4 @@
+#include <atomic>
 #include "web_server.h"
 #include "config.h"
 #include "temperature.h"
@@ -9,8 +10,12 @@
 #include "wifi_manager.h"
 #include "storage.h"
 #include "temp_history.h"
+#include "history_stream.h"
+#include "sleep_session.h"
 #include "sys_log.h"
+#include "crash_log.h"
 #include "ff_scan.h"
+#include "temp_safety.h"
 
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
@@ -19,33 +24,24 @@
 static AsyncWebServer server(HTTP_PORT);
 static bool serverRunning = false;
 
-// Operating modes
-typedef enum {
-    MODE_OFF = 0,
-    MODE_ON = 1   // Auto heating/cooling
-} OperatingMode;
-
-static OperatingMode currentMode = MODE_OFF;
-static unsigned long lastActivityTime = 0;  // Heartbeat: updated on target change or session start
-static unsigned long autoShutoffMs = AUTO_SHUTOFF_MS;  // Configurable auto-shutoff duration
-
 // Forward declarations
 static void setupRoutes(void);
 static void handleGetStatus(AsyncWebServerRequest* request);
-static void handleSetTarget(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
-static void handleSetMode(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
+static void handleSetTarget(AsyncWebServerRequest* request, JsonVariantConst doc);
+static void handleSetMode(AsyncWebServerRequest* request, JsonVariantConst doc);
 static void handleGetSchedule(AsyncWebServerRequest* request);
-static void handleSetSchedule(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
+static void handleSetSchedule(AsyncWebServerRequest* request, JsonVariantConst doc);
 static void handleGetSettings(AsyncWebServerRequest* request);
-static void handleSetSettings(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
-static void handleSetAlarm(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
-static void handleSetWifi(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
+static void handleSetSettings(AsyncWebServerRequest* request, JsonVariantConst doc);
+static void handleSetAlarm(AsyncWebServerRequest* request, JsonVariantConst doc);
+static void handleShiftAlarm(AsyncWebServerRequest* request, JsonVariantConst doc);
+static void handleSetWifi(AsyncWebServerRequest* request, JsonVariantConst doc);
 static void handleFactoryReset(AsyncWebServerRequest* request);
 static void handleGetHistory(AsyncWebServerRequest* request);
 static void handleGetProfile(AsyncWebServerRequest* request);
-static void handleSetProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
+static void handleSetProfile(AsyncWebServerRequest* request, JsonVariantConst doc);
 static void handleGetProfiles(AsyncWebServerRequest* request);
-static void handleSetActiveProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total);
+static void handleSetActiveProfile(AsyncWebServerRequest* request, JsonVariantConst doc);
 
 // Embedded HTML page
 static const char index_html[] PROGMEM = R"rawliteral(
@@ -70,8 +66,17 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .system-time { text-align: center; color: #a89080; font-size: 12px; margin-bottom: 10px; }
         .alarm-active { background: #f5a623; color: #1a1512; padding: 10px 15px; border-radius: 8px; text-align: center; margin-bottom: 15px; font-weight: 600; display: none; }
         .power-btn { width: 100%; padding: 20px; border: none; border-radius: 12px; font-size: 20px; cursor: pointer; background: #3d2c1f; color: #fff; transition: all 0.3s; margin-top: 15px; }
-        .power-btn.active { background: #f5a623; color: #1a1512; }
+        .power-btn.active { display: none; }
         .power-btn:hover { opacity: 0.8; }
+        .slide-stop { position: relative; width: 100%; height: 60px; border-radius: 12px; background: #3d2c1f; margin-top: 15px; overflow: hidden; display: none; touch-action: none; user-select: none; -webkit-user-select: none; }
+        .slide-stop.visible { display: block; }
+        .slide-stop-track { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+        .slide-stop-label { color: #a89080; font-size: 15px; letter-spacing: 1px; pointer-events: none; transition: opacity 0.3s; }
+        .slide-stop-thumb { position: absolute; left: 4px; top: 4px; width: 52px; height: 52px; border-radius: 10px; background: #f5a623; display: flex; align-items: center; justify-content: center; cursor: grab; transition: left 0.15s ease, background 0.2s; z-index: 2; }
+        .slide-stop-thumb.dragging { transition: none; cursor: grabbing; }
+        .slide-stop-thumb svg { width: 24px; height: 24px; fill: #1a1512; }
+        .slide-stop-fill { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(245,166,35,0.15); border-radius: 12px; pointer-events: none; transition: width 0.15s ease; }
+        .slide-stop-fill.dragging { transition: none; }
         .slider-container { margin: 20px 0; }
         .slider { width: 100%; height: 8px; border-radius: 4px; background: #3d2c1f; outline: none; -webkit-appearance: none; }
         .slider::-webkit-slider-thumb { -webkit-appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #f5a623; cursor: pointer; }
@@ -154,6 +159,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .profile-config label { color: #a89080; font-size: 12px; display: block; margin-bottom: 8px; }
         .profile-summary { background: #1a1512; padding: 12px; border-radius: 8px; font-size: 12px; color: #a89080; line-height: 1.6; }
         .profile-summary a { color: #f5a623; }
+        .profile-copy { background: #1a1512; border: 1px solid #3d2c1f; border-radius: 8px; padding: 10px; margin-bottom: 15px; }
+        .profile-copy label { color: #a89080; font-size: 12px; display: block; margin-bottom: 8px; }
+        .profile-copy-row { display: flex; gap: 8px; align-items: center; }
+        .profile-copy-row select { flex: 1; }
+        .profile-copy-row .btn { width: auto; padding: 10px 12px; font-size: 12px; }
+        .profile-copy-note { font-size: 11px; color: #7a6a5a; margin-top: 6px; }
         .modal-time-inputs { display: flex; gap: 5px; align-items: center; }
         .modal-time-inputs input { width: 60px; text-align: center; }
         .checkbox-row { display: flex; align-items: center; gap: 10px; cursor: pointer; color: #eee; }
@@ -164,6 +175,9 @@ static const char index_html[] PROGMEM = R"rawliteral(
         .modal-footer { padding: 20px; border-top: 1px solid #3d2c1f; display: flex; gap: 10px; }
         .modal-footer .btn { flex: 1; }
         .btn-secondary { background: #3d2c1f; color: #a89080; }
+        .session-actions { display: flex; gap: 8px; margin: 6px 0 12px; }
+        .session-actions .btn { flex: 1; width: auto; padding: 12px 6px; min-height: 44px; }
+        .session-control-label { color: #a89080; font-size: 13px; margin-top: 10px; }
         .session-card { border: 2px solid #f5a623; }
         .edit-profile-link { color: #f5a623; font-size: 12px; text-decoration: underline; cursor: pointer; margin-top: 10px; display: inline-block; }
         .log-controls { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
@@ -182,6 +196,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
     <div class="container">
         <h1>Eight Sleep DIY</h1>
 
+        <div class="warning-banner" id="safetyWarning">Water temperature outside safety limits. Heating and cooling stopped.</div>
         <div class="warning-banner" id="pumpWarning">Pump Failure Detected - System Disabled</div>
 
         <div class="card">
@@ -193,15 +208,28 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <span class="temp-value" id="currentTemp">--</span>
                 <span class="temp-unit">°C</span>
                 <div class="temp-target">Target: <span id="targetTemp">--</span>°C</div>
-                <div class="temp-target" id="ambientDisplay" style="color:#888;display:none">Room: <span id="ambientTemp">--</span>°C <span id="ambientEmaDisplay" style="font-size:11px;color:#666"></span></div>
+                <div class="temp-target" id="ambientDisplay" style="color:#888;display:none"><span id="ambientLabel">Room</span>: <span id="ambientTemp">--</span>°C <span id="ambientEmaDisplay" style="font-size:11px;color:#666"></span></div>
             </div>
             <button class="power-btn" id="powerBtn" onclick="togglePower()">Start Sleep</button>
+            <div class="slide-stop" id="slideStop">
+                <div class="slide-stop-fill" id="slideStopFill"></div>
+                <div class="slide-stop-track">
+                    <span class="slide-stop-label" id="slideStopLabel">slide to stop</span>
+                </div>
+                <div class="slide-stop-thumb" id="slideStopThumb">
+                    <svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+                </div>
+            </div>
             <div style="display:flex; gap:10px; margin-top:10px">
                 <button class="btn" style="flex:1; background:#3d2c1f; color:#a89080" onclick="openProfileEditorModal()">Profiles</button>
                 <button class="btn" style="flex:1; background:#3d2c1f; color:#a89080" onclick="openSettingsModal()">Settings</button>
             </div>
         </div>
 
+        <div class="card" id="clockRecovery" style="display:none" role="status">
+            Waiting for the clock to resume your session.
+            <button class="btn btn-secondary" onclick="stopSleep()">End interrupted session</button>
+        </div>
         <div class="card session-card" id="sessionCard" style="display:none">
             <h2>Current Session</h2>
             <div class="status-row">
@@ -218,12 +246,31 @@ static const char index_html[] PROGMEM = R"rawliteral(
             </div>
             <div class="status-row" id="sessionAlarmRow" style="display:none">
                 <span class="status-label">Wake-Up Warming</span>
-                <span class="status-value" id="sessionAlarm">--</span>
+                <span class="status-value" id="sessionAlarm" aria-live="polite">--</span>
+            </div>
+            <div id="alarmAdjustment" hidden>
+                <div class="session-actions">
+                    <button class="btn btn-secondary" id="alarmEarlier" type="button" onclick="shiftAlarm(-15)">15 min earlier</button>
+                    <button class="btn btn-secondary" id="alarmLater" type="button" onclick="shiftAlarm(15)">15 min later</button>
+                </div>
+                <div id="alarmShiftError" class="session-info" role="status"></div>
             </div>
             <div class="status-row">
                 <span class="status-label">Auto-off</span>
                 <span class="status-value" id="sessionAutoOff">--</span>
             </div>
+            <div class="input-group" style="margin-top:12px"><label for="runningProfile">Change session profile</label>
+            <select id="runningProfile" onchange="changeRunningProfile(this)"></select></div>
+            <div id="profileTimeline" hidden>
+                <div class="session-control-label">Profile elapsed · <span id="profileElapsed" style="color:#eee"></span></div>
+                <div class="session-actions"><button class="btn btn-secondary" id="shiftBackBtn" onclick="sessionAction('/api/profile/shift',{deltaMinutes:-15})">−15 min</button>
+                <button class="btn btn-secondary" id="shiftFwdBtn" onclick="sessionAction('/api/profile/shift',{deltaMinutes:15})">+15 min</button></div>
+            </div>
+            <div class="session-control-label">Temporary temperature change · 30 min</div>
+            <div class="session-actions"><button class="btn btn-secondary" id="coolStep" onclick="sessionAction('/api/warm',{steps:-1})">−0.5°C</button>
+            <button class="btn btn-secondary" id="warmStep" onclick="sessionAction('/api/warm',{steps:1})">+0.5°C</button>
+            <button class="btn btn-secondary" id="cancelWarm" onclick="sessionAction('/api/warm',{steps:0})">Cancel</button></div>
+            <div id="warmStatus" class="session-info" role="status"></div>
             <button class="btn" id="startProfileBtn" style="display:none;width:100%;margin-top:12px" onclick="endPreWarm()">I'm in Bed — Start Profile</button>
             <div class="inbed-toggle" id="inBedToggle"><label class="toggle"><input type="checkbox" id="inBedCheck" onchange="toggleInBed()"><span class="toggle-slider"></span></label><span class="inbed-toggle-label">In Bed</span></div>
             <a class="edit-profile-link" onclick="openProfileEditorModal()">Edit custom profile...</a>
@@ -248,6 +295,15 @@ static const char index_html[] PROGMEM = R"rawliteral(
                             <option value="3">Profile 4</option>
                             <option value="4">Profile 5</option>
                         </select>
+                    </div>
+
+                    <div class="profile-copy">
+                        <label>Copy From</label>
+                        <div class="profile-copy-row">
+                            <select id="profileCopySource"></select>
+                            <button class="btn btn-secondary" id="copyProfileBtn" disabled onclick="copyProfileIntoSelected()">Copy</button>
+                        </div>
+                        <div class="profile-copy-note">Replaces the selected profile slot with an editable copy.</div>
                     </div>
 
                     <div class="input-group" style="margin-bottom:15px">
@@ -286,7 +342,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-secondary" onclick="closeProfileEditorModal()">Cancel</button>
-                    <button class="btn" onclick="saveProfile(); closeProfileEditorModal()">Save Profile</button>
+                    <button class="btn" id="saveProfileBtn" disabled onclick="saveProfile()">Save Profile</button>
                 </div>
             </div>
         </div>
@@ -343,16 +399,25 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 <button onclick="setLogFilter(1, this)">Warn</button>
                 <button onclick="setLogFilter(0, this)">Info</button>
                 <span style="flex:1"></span>
-                <button onclick="showPersistentLogs()">Boot Log</button>
-                <button onclick="clearLogDisplay()">Clear</button>
+                <button onclick="clearLogDisplay()">Clear view</button>
                 <label style="font-size:12px;color:#a89080;cursor:pointer"><input type="checkbox" id="logAutoScroll" checked style="accent-color:#f5a623"> Auto-scroll</label>
             </div>
             <div class="log-area" id="logArea"></div>
+            <details style="margin-top:12px" ontoggle="if (this.open) showCrashHistory()">
+                <summary>Crash history</summary>
+                <pre class="log-area" style="white-space:pre-wrap;overflow-wrap:anywhere" id="crashHistory" role="status"></pre>
+                <div class="log-controls">
+                    <button onclick="showCrashHistory()">Refresh history</button>
+                    <a href="/api/logs/report" download="eightsleep-diagnostics.json">Download diagnostic report</a>
+                </div>
+            </details>
         </div>
 
         <div class="card">
             <h2>Saved Sessions</h2>
             <p style="color:#a89080;font-size:12px;margin-bottom:8px">Sleep sessions are auto-saved when stopped. Up to 5 slots.</p>
+            <p id="recordingError" role="status"></p>
+            <button id="formatStorage" hidden onclick="reinitializeStorage()">Reinitialize recording storage</button>
             <div id="sessionList" style="font-size:13px">Loading...</div>
         </div>
 
@@ -406,9 +471,9 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     <div class="modal-step">
                         <h3>Control Tuning</h3>
                         <div class="input-row">
-                            <div class="input-group"><label>Kp</label><input type="number" id="pidKp" step="1" value="50"></div>
-                            <div class="input-group"><label>Ki</label><input type="number" id="pidKi" step="0.1" value="0.5"></div>
-                            <div class="input-group"><label>Kd</label><input type="number" id="pidKd" step="1" value="10"></div>
+                            <div class="input-group"><label>Kp</label><input type="number" id="pidKp" min="0" max="10000" step="1" value="50"></div>
+                            <div class="input-group"><label>Ki</label><input type="number" id="pidKi" min="0" max="10000" step="0.1" value="0.5"></div>
+                            <div class="input-group"><label>Kd</label><input type="number" id="pidKd" min="0" max="10000" step="1" value="10"></div>
                         </div>
                         <div class="input-group" style="margin-top:10px">
                             <label>Switchover (°C)</label>
@@ -454,8 +519,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     <div class="modal-step">
                         <h3>Thermal Alarm</h3>
                         <div class="input-row">
-                            <div class="input-group"><label>Pre-alarm (min)</label><input type="number" id="settingAlarmPreMin" min="5" max="60" value="20"></div>
-                            <div class="input-group"><label>Auto-off (min)</label><input type="number" id="settingAlarmShutoffMin" min="10" max="60" value="30"></div>
+                            <div class="input-group"><label>Pre-alarm (min)</label><input type="number" id="settingAlarmPreMin" min="0" step="1" value="20" max="720"></div>
+                            <div class="input-group"><label>Auto-off (min)</label><input type="number" id="settingAlarmShutoffMin" min="0" step="1" value="30" max="720"></div>
                         </div>
                     </div>
                     <div class="modal-step">
@@ -467,7 +532,6 @@ static const char index_html[] PROGMEM = R"rawliteral(
                         </label>
                         <div class="input-row">
                             <div class="input-group"><label>Duration (sec)</label><input type="number" id="settingAlarmPinDuration" min="5" max="300" value="60"></div>
-                            <div class="input-group"><label>Snooze (min)</label><input type="number" id="settingAlarmPinSnooze" min="1" max="30" value="5"></div>
                         </div>
                     </div>
                     <div class="modal-step">
@@ -482,8 +546,12 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     <div class="modal-step">
                         <h3>Temperature Limits</h3>
                         <div class="input-row">
-                            <div class="input-group"><label>Min (°C)</label><input type="number" id="settingTempMin" min="5" max="20" step="0.5" value="5"></div>
-                            <div class="input-group"><label>Max (°C)</label><input type="number" id="settingTempMax" min="25" max="45" step="0.5" value="40"></div>
+                            <div class="input-group"><label>Target Min (°C)</label><input type="number" id="settingTempMin" step="0.5" value="5"></div>
+                            <div class="input-group"><label>Target Max (°C)</label><input type="number" id="settingTempMax" step="0.5" value="40"></div>
+                        </div>
+                        <div class="input-row">
+                            <div class="input-group"><label>Safety Min (°C)</label><input type="number" id="settingSafetyTempMin" step="0.5" value="5"></div>
+                            <div class="input-group"><label>Safety Max (°C)</label><input type="number" id="settingSafetyTempMax" step="0.5" value="45"></div>
                         </div>
                     </div>
                     <div class="modal-step">
@@ -507,7 +575,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-secondary" onclick="closeSettingsModal()">Cancel</button>
-                    <button class="btn" onclick="saveAllSettings()">Save Settings</button>
+                    <button class="btn" id="saveSettingsBtn" disabled onclick="saveAllSettings()">Save Settings</button>
                 </div>
             </div>
         </div>
@@ -567,15 +635,19 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     </label>
                     <div id="modalAlarmConfig" class="alarm-config" style="display:none">
                         <label>Warm to</label>
-                        <input type="number" id="modalAlarmTemp" min="18" max="30" step="0.5" value="22">
+                        <input type="number" id="modalAlarmTemp" step="0.5" value="22">
                         <span style="color:#a89080">°C</span>
+                        <label>Start</label>
+                        <input type="number" id="modalAlarmPreMin" min="0" step="1" value="20" oninput="updateModalAlarmOffsetDesc()" max="720">
+                        <span style="color:#a89080">min before</span>
                     </div>
-                    <p class="step-desc" style="margin-top:10px">Warming starts 20 min before wake time.</p>
+                    <p class="step-desc" id="modalAlarmOffsetDesc" style="margin-top:10px">Warming starts 20 min before wake time.</p>
                 </div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" onclick="closeSleepModal()">Cancel</button>
-                <button class="btn" onclick="startSleepSession()">Start Sleep</button>
+                <span id="sleepNotice" role="status"></span>
+                <button id="startNightBtn" class="btn" disabled onclick="startSleepSession()">Start Sleep</button>
             </div>
         </div>
     </div>
@@ -586,12 +658,17 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         // Abort controller: cancel all pending fetches on page unload/visibility change
         let abortCtrl = new AbortController();
+        let pollTimeouts = [];
         let pollIntervals = [];
 
         // Cancel requests and stop polling when page is hidden or unloading
         function cancelAllRequests() {
             abortCtrl.abort();
             abortCtrl = new AbortController();
+            pollTimeouts.forEach(clearTimeout);
+            pollTimeouts = [];
+            clearInterval(ffPollTimer);
+            ffPollTimer = null;
             pollIntervals.forEach(id => clearInterval(id));
             pollIntervals = [];
         }
@@ -602,30 +679,52 @@ static const char index_html[] PROGMEM = R"rawliteral(
             if (document.hidden) {
                 cancelAllRequests();
             } else {
+                cancelAllRequests();
+                pollFFScan();
+                fetchSettings();
                 // Restart polling when page becomes visible again (with stagger)
-                setTimeout(() => { fetchStatus(); pollIntervals.push(setInterval(fetchStatus, 2000)); }, 0);
-                setTimeout(() => { fetchHistory(); pollIntervals.push(setInterval(fetchHistory, 60000)); }, 500);
-                setTimeout(() => { fetchLogs(); pollIntervals.push(setInterval(fetchLogs, 3000)); }, 1000);
+                pollTimeouts.push(setTimeout(() => { fetchStatus(); pollIntervals.push(setInterval(fetchStatus, 2000)); }, 0));
+                pollTimeouts.push(setTimeout(() => { fetchHistory(); pollIntervals.push(setInterval(fetchHistory, 60000)); }, 500));
+                pollTimeouts.push(setTimeout(() => { fetchLogs(); pollIntervals.push(setInterval(fetchLogs, 3000)); }, 1000));
             }
         });
 
-        function apiFetch(url, opts) {
-            return fetch(url, { ...opts, signal: abortCtrl.signal });
+        async function apiFetch(url, opts) {
+            const res = await fetch(url, { ...opts, signal: abortCtrl.signal });
+            if (!res.ok) {
+                const error = await res.json().catch(() => ({}));
+                throw new Error(error.error || 'Controller returned HTTP ' + res.status);
+            }
+            return res;
         }
 
         // In-flight guards: prevent concurrent requests to the same polling endpoint.
         // If the ESP is slow, the next setInterval tick fires while the previous
         // request is still pending, piling up connections and exhausting sockets.
         let _busy = {};
-        function guardedFetch(key, fn) {
-            if (_busy[key]) return Promise.resolve();
+        let _rerun = {};
+        function guardedFetch(key, fn, queue = false) {
+            if (_busy[key]) {
+                if (queue) _rerun[key] = true;
+                return Promise.resolve();
+            }
             _busy[key] = true;
-            return fn().finally(() => { _busy[key] = false; });
+            return fn().finally(() => {
+                _busy[key] = false;
+                if (_rerun[key]) {
+                    _rerun[key] = false;
+                    guardedFetch(key, fn);
+                }
+            });
         }
 
         // Modal state
         let sleepModalProfile = 'steady';
-        let customProfileData = null;
+        let nightProfiles = [];
+        let runningOptionsKey;
+        let switchingProfile = false;
+        let recordingRevision = null;
+        const PROFILE_NAME_MAX = 15;
 
         // Custom profile state (for editor)
         let customProfile = {
@@ -636,23 +735,27 @@ static const char index_html[] PROGMEM = R"rawliteral(
             wakeHour: 7, wakeMinute: 0,
             points: []
         };
+        let editorRequest = 0;
+        let editorReady = false;
         let allProfiles = [];  // Cache of all profile names
 
-        function fetchStatus() { return guardedFetch('status', _fetchStatus); }
+        function fetchStatus(queue = false) { return guardedFetch('status', _fetchStatus, queue); }
         async function _fetchStatus() {
             try {
                 const res = await apiFetch(API + '/api/status');
                 const data = await res.json();
 
-                document.getElementById('currentTemp').textContent = data.temperature.toFixed(1);
+                document.getElementById('currentTemp').textContent = Number.isFinite(data.temperature) ? data.temperature.toFixed(1) : '—';
                 document.getElementById('targetTemp').textContent = data.target.toFixed(1);
 
-                // Ambient temperature display (raw measured + EMA for FF)
-                if (data.ambientTemp !== undefined && !isNaN(data.ambientTemp)) {
+                // Ambient temperature display (sensor or manual)
+                if (Number.isFinite(data.ambientTemp)) {
                     document.getElementById('ambientDisplay').style.display = 'block';
                     document.getElementById('ambientTemp').textContent = data.ambientTemp.toFixed(1);
+                    const label = data.ambientSensor ? 'Room' : 'Room (manual)';
+                    document.getElementById('ambientLabel').textContent = label;
                     const emaEl = document.getElementById('ambientEmaDisplay');
-                    if (data.ambientEma !== undefined) {
+                    if (Number.isFinite(data.ambientEma)) {
                         emaEl.textContent = '(FF: ' + data.ambientEma.toFixed(1) + ')';
                     }
                 } else {
@@ -661,17 +764,53 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
                 // Pump failure warning
                 const warning = document.getElementById('pumpWarning');
+                document.getElementById('safetyWarning').style.display = data.safetyTripped ? 'block' : 'none';
                 warning.style.display = data.pumpFailed ? 'block' : 'none';
 
                 // Power button state
                 isOn = data.mode === 1;
                 const btn = document.getElementById('powerBtn');
-                btn.textContent = isOn ? 'Stop' : 'Start Sleep';
+                btn.textContent = 'Start Sleep';
+                btn.disabled = !!data.waitingForClock;
+                document.getElementById('clockRecovery').style.display = data.waitingForClock ? 'block' : 'none';
+                if (recordingRevision !== data.recordingRevision) fetchSessions();
+                document.getElementById('formatStorage').hidden = !data.storageMountFailed;
+                document.getElementById('recordingError').textContent = data.recordingError || '';
+                const select = document.getElementById('runningProfile');
+                if (!switchingProfile && document.activeElement !== select && isOn) {
+                    const options = data.profile.options;
+                    const key = JSON.stringify(options);
+                    if (key !== runningOptionsKey) {
+                        select.replaceChildren(new Option('Steady Temp', 'steady'),
+                            ...options.map(p => new Option(p.name, p.index)));
+                        runningOptionsKey = key;
+                    }
+                    select.value = data.profile.active ? data.profile.index : 'steady';
+                }
+                const elapsed = data.profile.elapsedMinutes;
+                document.getElementById('profileTimeline').hidden = elapsed < 0;
+                if (elapsed >= 0) {
+                    document.getElementById('profileElapsed').textContent =
+                        (elapsed >= 60 ? Math.floor(elapsed / 60) + 'h ' : '') + elapsed % 60 + 'm';
+                    document.getElementById('shiftBackBtn').disabled = elapsed === 0;
+                }
+                document.getElementById('coolStep').disabled = document.getElementById('warmStep').disabled = !!data.alarm?.active;
+                document.getElementById('cancelWarm').hidden = !data.warmSeconds;
+                document.getElementById('warmStatus').textContent =
+                    (data.alarm?.active ? 'Wake-up warming takes priority' : '') +
+                    (data.alarm?.active && data.warmSeconds ? ' · ' : '') +
+                    (data.warmSeconds ? (data.warmOffset > 0 ? '+' : '') + data.warmOffset.toFixed(1) +
+                     '°C · ' + Math.ceil(data.warmSeconds / 60) + ' min left' : '');
                 btn.classList.toggle('active', isOn);
+                document.getElementById('slideStop').classList.toggle('visible', isOn);
+                if (!isOn) resetSlideThumb();
 
                 // Session card
                 const sessionCard = document.getElementById('sessionCard');
                 sessionCard.style.display = isOn ? 'block' : 'none';
+                const hasSessionAlarm = isOn && data.alarm?.enabled;
+                document.getElementById('alarmAdjustment').hidden = !hasSessionAlarm;
+                if (!hasSessionAlarm) document.getElementById('alarmShiftError').textContent = '';
 
                 if (isOn) {
                     // Profile type
@@ -686,9 +825,11 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     } else if (data.profile && data.profile.active) {
                         profileEl.textContent = data.profile.name || (data.profile.mode === 0 ? 'Elapsed Profile' : 'Percentage Profile');
                         startBtn.style.display = 'none';
-                        inBedDiv.style.display = 'none';
+                        inBedDiv.style.display = 'flex';
+                        inBedCheck.checked = data.occupied;
+                        inBedDiv.classList.toggle('on', data.occupied);
                     } else {
-                        profileEl.textContent = 'Steady ' + data.target.toFixed(1) + '°C';
+                        profileEl.textContent = 'Steady temperature';
                         startBtn.style.display = 'none';
                         inBedDiv.style.display = 'flex';
                         inBedCheck.checked = data.occupied;
@@ -711,12 +852,15 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
                     // Thermal alarm
                     const alarmRow = document.getElementById('sessionAlarmRow');
-                    if (data.alarm && data.alarm.enabled) {
+                    if (hasSessionAlarm) {
                         alarmRow.style.display = 'flex';
-                        document.getElementById('sessionAlarm').textContent =
+                        const preText = data.alarm.preMinutes !== undefined ? ' (' + data.alarm.preMinutes + ' min before)' : '';
+                        const alarmText =
                             String(data.alarm.hour).padStart(2,'0') + ':' +
                             String(data.alarm.minute).padStart(2,'0') + ' → ' +
-                            data.alarm.target.toFixed(1) + '°C';
+                            data.alarm.target.toFixed(1) + '°C' + preText;
+                        const alarmValue = document.getElementById('sessionAlarm');
+                        if (alarmValue.textContent !== alarmText) alarmValue.textContent = alarmText;
                     } else {
                         alarmRow.style.display = 'none';
                     }
@@ -742,6 +886,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 }
                 // Store terms for click breakdown
                 peltierEl._terms = data.peltier;
+                peltierEl.renderTerms();
 
                 // Fan/Pump status
                 document.getElementById('fanStatus').textContent = data.fan ? 'On' : 'Off';
@@ -779,99 +924,192 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         function togglePower() {
-            if (isOn) {
-                // Stop - immediate action
-                apiFetch(API + '/api/mode', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ mode: 0 })
-                }).then(() => fetchStatus());
-            } else {
-                // Start - open configuration dialog
+            if (!isOn) {
                 openSleepModal();
             }
         }
 
+        async function postJson(path, payload) {
+            return apiFetch(API + path, { method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify(payload) });
+        }
+
+        async function sessionAction(path, payload) {
+            try { await postJson(path, payload); }
+            catch (e) { alert(e.message); }
+            finally { fetchStatus(true); }
+        }
+
+        async function shiftAlarm(deltaMinutes) {
+            const earlier = document.getElementById('alarmEarlier');
+            const later = document.getElementById('alarmLater');
+            const error = document.getElementById('alarmShiftError');
+            earlier.disabled = later.disabled = true;
+            error.textContent = '';
+            try { await postJson('/api/alarm/shift', {deltaMinutes}); }
+            catch (e) { error.textContent = e.message; }
+            finally {
+                await fetchStatus(true);
+                earlier.disabled = later.disabled = false;
+            }
+        }
+
+        async function changeRunningProfile(select) {
+            switchingProfile = true;
+            const custom = select.value !== 'steady';
+            select.disabled = true;
+            try { await postJson('/api/session/profile', {custom, profileIndex: custom ? Number(select.value) : 0}); }
+            catch (e) { alert(e.message); }
+            finally {
+                select.blur();
+                switchingProfile = false;
+                select.disabled = false;
+                fetchStatus(true);
+            }
+        }
+
+        async function stopSleep() {
+            try { await postJson('/api/mode', {mode: 0}); }
+            catch (e) { alert(e.message); }
+            finally { fetchStatus(); fetchSessions(); }
+        }
+
+        // Slide-to-stop logic
+        var slideThumbX = 0;
+        (function() {
+            const slider = document.getElementById('slideStop');
+            const thumb = document.getElementById('slideStopThumb');
+            const fill = document.getElementById('slideStopFill');
+            const label = document.getElementById('slideStopLabel');
+            let dragging = false, startX = 0;
+            const pad = 4;
+
+            function getMax() { return slider.offsetWidth - thumb.offsetWidth - pad * 2; }
+
+            function onStart(e) {
+                dragging = true;
+                slideThumbX = 0;
+                startX = (e.touches ? e.touches[0] : e).clientX;
+                thumb.classList.add('dragging');
+                fill.classList.add('dragging');
+            }
+            function onMove(e) {
+                if (!dragging) return;
+                e.preventDefault();
+                const x = (e.touches ? e.touches[0] : e).clientX - startX;
+                const max = getMax();
+                slideThumbX = Math.max(0, Math.min(x, max));
+                thumb.style.left = (slideThumbX + pad) + 'px';
+                fill.style.width = (slideThumbX + thumb.offsetWidth + pad) + 'px';
+                label.style.opacity = 1 - (slideThumbX / max);
+            }
+            function onEnd() {
+                if (!dragging) return;
+                dragging = false;
+                thumb.classList.remove('dragging');
+                fill.classList.remove('dragging');
+                if (slideThumbX >= getMax() * 0.85) {
+                    stopSleep();
+                }
+                resetSlideThumb();
+            }
+
+            thumb.addEventListener('mousedown', onStart);
+            thumb.addEventListener('touchstart', onStart, { passive: true });
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('touchmove', onMove, { passive: false });
+            window.addEventListener('mouseup', onEnd);
+            window.addEventListener('touchend', onEnd);
+        })();
+
+        function resetSlideThumb() {
+            slideThumbX = 0;
+            const thumb = document.getElementById('slideStopThumb');
+            const fill = document.getElementById('slideStopFill');
+            const label = document.getElementById('slideStopLabel');
+            thumb.style.left = '4px';
+            fill.style.width = '0px';
+            label.style.opacity = 1;
+        }
+
         // Modal functions
-        let modalSelectedProfileIndex = 0;
+        let nightRequest = 0;
+        let setupReady = false;
 
-        function openSleepModal() {
-            sleepModalProfile = 'steady';
-            document.getElementById('optSteady').classList.add('active');
-            document.getElementById('optCustom').classList.remove('active');
-            document.getElementById('steadyConfig').style.display = 'block';
-            document.getElementById('customConfig').style.display = 'none';
-            updateWakeTimeDesc();
-
-            // Load all profiles for modal selector
-            apiFetch(API + '/api/profiles')
-                .then(r => r.json())
-                .then(data => {
-                    const profiles = (data.profiles || []).filter(p => p.index !== undefined);
-                    const select = document.getElementById('modalProfileSelect');
-                    select.innerHTML = '';
-                    profiles.forEach(p => {
-                        if (p.pointCount > 0) {  // Only show profiles with points
-                            const opt = document.createElement('option');
-                            opt.value = p.index;
-                            opt.textContent = p.name;
-                            if (p.isActive) opt.selected = true;
-                            select.appendChild(opt);
-                        }
-                    });
-                    if (select.options.length === 0) {
-                        const opt = document.createElement('option');
-                        opt.value = '-1';
-                        opt.textContent = 'No profiles configured';
-                        select.appendChild(opt);
-                    }
-                    modalSelectedProfileIndex = parseInt(select.value);
-                    // Load the selected profile data
-                    return apiFetch(API + '/api/profile?index=' + modalSelectedProfileIndex);
-                })
-                .then(r => r.json())
-                .then(data => {
-                    customProfileData = data;
-                    updateProfileSummary();
-                    updateWakeTimeDesc();
-                });
-
-            // Load current alarm settings
-            apiFetch(API + '/api/status')
-                .then(r => r.json())
-                .then(data => {
-                    document.getElementById('modalAlarmEnabled').checked = data.alarm ? data.alarm.enabled : false;
-                    document.getElementById('modalAlarmTemp').value = data.alarm ? data.alarm.target : 22;
-                    document.getElementById('modalWakeHour').value = data.alarm ? data.alarm.hour : 7;
-                    document.getElementById('modalWakeMin').value = data.alarm ? data.alarm.minute : 0;
-                    toggleModalAlarmConfig();
-                });
-
-            document.getElementById('sleepModal').style.display = 'flex';
+        async function openSleepModal() {
+            const id = ++nightRequest;
+            setupReady = false;
+            const el = name => document.getElementById(name);
+            el('sleepModal').style.display = 'flex';
+            el('sleepModal').querySelector('.modal-body').hidden = true;
+            el('startNightBtn').disabled = true;
+            el('sleepNotice').textContent = 'Loading your settings…';
+            try {
+                const data = await (await apiFetch(API + '/api/profiles')).json();
+                if (id !== nightRequest) return;
+                const s = data.lastNight;
+                nightProfiles = data.profiles.filter(p => p.pointCount > 0);
+                const select = el('modalProfileSelect');
+                select.replaceChildren(...nightProfiles.map(p => new Option(p.name, p.index)));
+                if (nightProfiles.some(p => p.index === s.profileIndex)) select.value = s.profileIndex;
+                else if (s.custom) select.selectedIndex = -1;
+                const slider = el('modalTempSlider');
+                slider.min = data.minTemp;
+                slider.max = data.maxTemp;
+                slider.value = s.target;
+                el('modalTempValue').textContent = Number(slider.value).toFixed(1) + '°C';
+                el('modalWakeHour').value = s.wakeHour;
+                el('modalWakeMin').value = s.wakeMinute;
+                el('modalPreWarm').checked = s.preWarm;
+                el('modalAlarmEnabled').checked = s.alarmEnabled;
+                el('modalAlarmTemp').min = data.minTemp;
+                el('modalAlarmTemp').max = data.maxTemp;
+                el('modalAlarmTemp').value = Math.min(data.maxTemp, Math.max(data.minTemp, s.alarmTarget));
+                el('modalAlarmPreMin').value = s.preMinutes;
+                toggleModalAlarmConfig();
+                updateModalAlarmOffsetDesc();
+                setupReady = true;
+                selectSleepProfile(s.custom ? 'custom' : 'steady');
+                el('sleepNotice').textContent = '';
+                el('sleepModal').querySelector('.modal-body').hidden = false;
+            } catch (e) {
+                if (id === nightRequest) el('sleepNotice').textContent = 'Could not load settings. ' + e.message;
+            }
         }
 
         function closeSleepModal() {
+            ++nightRequest;
+            setupReady = false;
             document.getElementById('sleepModal').style.display = 'none';
         }
 
         async function endPreWarm() {
-            await apiFetch(API + '/api/profile/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: '{}'
-            });
-            fetchStatus();
+            try {
+                await apiFetch(API + '/api/profile/start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                fetchStatus();
+            } catch (e) {
+                alert(e.message);
+            }
         }
 
         async function toggleInBed() {
-            const checked = document.getElementById('inBedCheck').checked;
-            document.getElementById('inBedToggle').classList.toggle('on', checked);
-            await apiFetch(API + '/api/occupied', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ occupied: checked })
-            });
-            fetchStatus();
+            try {
+                const checked = document.getElementById('inBedCheck').checked;
+                await apiFetch(API + '/api/occupied', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ occupied: checked })
+                });
+                document.getElementById('inBedToggle').classList.toggle('on', checked);
+                fetchStatus();
+            } catch (e) {
+                document.getElementById('inBedCheck').checked = document.getElementById('inBedToggle').classList.contains('on');
+                alert(e.message);
+            }
         }
 
         // Peltier click: show PID term breakdown
@@ -879,13 +1117,11 @@ static const char index_html[] PROGMEM = R"rawliteral(
             const el = document.getElementById('peltierStatus');
             let expanded = false;
             el.style.cursor = 'pointer';
-            el.addEventListener('click', function() {
+            el.addEventListener('click', () => { expanded = !expanded; el.renderTerms(); });
+            el.renderTerms = function() {
                 const t = el._terms;
                 if (!t) return;
-                expanded = !expanded;
                 if (!expanded || t.mode === 0) {
-                    // Collapse back to normal display
-                    expanded = false;
                     if (t.mode === 0) { el.textContent = 'Off'; }
                     else { el.textContent = (t.mode === 1 ? 'Heating' : 'Cooling') + ' ' + Math.round(t.duty / 2.55) + '%'; }
                     return;
@@ -896,7 +1132,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 }
                 const fmt = v => (v >= 0 ? '+' : '') + (v / 2.55).toFixed(1) + '%';
                 el.textContent = 'FF' + fmt(t.ff) + ' P' + fmt(t.p) + ' I' + fmt(t.i) + ' D' + fmt(t.d);
-            });
+            };
         })();
 
         function selectSleepProfile(profile) {
@@ -906,60 +1142,18 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('steadyConfig').style.display = profile === 'steady' ? 'block' : 'none';
             document.getElementById('customConfig').style.display = profile === 'custom' ? 'block' : 'none';
             document.getElementById('preWarmStep').style.display = profile === 'custom' ? 'block' : 'none';
-            updateWakeTimeDesc();
-        }
-
-        function updateWakeTimeDesc() {
-            const desc = document.getElementById('wakeTimeDesc');
-            if (sleepModalProfile === 'custom' && customProfileData && customProfileData.mode === 1) {
-                desc.textContent = 'Your profile uses percentage-based timing. This sets your wake time for both the profile and alarm.';
-            } else {
-                desc.textContent = 'When do you plan to wake up? Used for thermal alarm timing.';
-            }
+            updateProfileSummary();
         }
 
         function updateProfileSummary() {
-            const select = document.getElementById('modalProfileSelect');
-            const selectedIndex = parseInt(select.value);
-            const el = document.getElementById('profileSummary');
-
-            if (selectedIndex < 0) {
-                el.innerHTML = '<p>No profiles configured.</p><p><a href="#" onclick="closeSleepModal();showProfileEditor();">Create one now</a></p>';
-                return;
-            }
-
-            // If selection changed, fetch new profile data
-            if (selectedIndex !== modalSelectedProfileIndex) {
-                modalSelectedProfileIndex = selectedIndex;
-                apiFetch(API + '/api/profile?index=' + selectedIndex)
-                    .then(r => r.json())
-                    .then(data => {
-                        customProfileData = data;
-                        renderProfileSummary();
-                        updateWakeTimeDesc();
-                    });
-            } else {
-                renderProfileSummary();
-            }
-        }
-
-        function renderProfileSummary() {
-            const el = document.getElementById('profileSummary');
-            if (!customProfileData || !customProfileData.points || customProfileData.points.length === 0) {
-                el.innerHTML = '<p>This profile has no temperature points.</p><p><a href="#" onclick="closeSleepModal();showProfileEditor();">Edit profile</a></p>';
-                return;
-            }
-
-            const modeText = customProfileData.mode === 0 ? 'Time of day' : 'Percentage-based';
-            const pointCount = customProfileData.points.length;
-            const temps = customProfileData.points.map(p => p.temp);
-            const minT = Math.min(...temps).toFixed(1);
-            const maxT = Math.max(...temps).toFixed(1);
-
-            el.innerHTML =
-                '<p><strong>Mode:</strong> ' + modeText + '</p>' +
-                '<p><strong>Points:</strong> ' + pointCount + ' temperature points</p>' +
-                '<p><strong>Range:</strong> ' + minT + '°C - ' + maxT + '°C</p>';
+            const selected = document.getElementById('modalProfileSelect').value;
+            const profile = nightProfiles.find(p => String(p.index) === selected);
+            document.getElementById('profileSummary').textContent = profile
+                ? profile.pointCount + ' points · ' + profile.minTarget + '–' + profile.maxTarget + '°C'
+                : 'Select a configured profile or choose Steady Temp.';
+            document.getElementById('startNightBtn').disabled = !setupReady || (sleepModalProfile === 'custom' && !profile);
+            document.getElementById('wakeTimeDesc').textContent = sleepModalProfile === 'custom' && profile?.mode === 1
+                ? 'Wake time for this profile and its alarm.' : 'Wake time for the thermal alarm.';
         }
 
         function toggleModalAlarmConfig() {
@@ -967,71 +1161,44 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('modalAlarmConfig').style.display = enabled ? 'flex' : 'none';
         }
 
+        function nonNegativeInt(value, fallback) {
+            const parsed = parseInt(value);
+            if (isNaN(parsed)) return fallback;
+            return Math.max(0, parsed);
+        }
+
+        function getModalAlarmPreMinutes() {
+            return nonNegativeInt(document.getElementById('modalAlarmPreMin').value, 20);
+        }
+
+        function updateModalAlarmOffsetDesc() {
+            const minutes = getModalAlarmPreMinutes();
+            document.getElementById('modalAlarmOffsetDesc').textContent = 'Warming starts ' + minutes + ' min before wake time.';
+        }
+
         async function startSleepSession() {
-            // 1. Set profile/temperature
-            if (sleepModalProfile === 'steady') {
-                const temp = parseFloat(document.getElementById('modalTempSlider').value);
-                await apiFetch(API + '/api/target', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ target: temp })
-                });
-                // Disable custom profile
-                if (customProfileData && customProfileData.index !== undefined) {
-                    await apiFetch(API + '/api/profile', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ ...customProfileData, enabled: false })
-                    });
-                }
-            } else {
-                // Enable selected custom profile with wake time update if percentage mode
-                const selectedIndex = parseInt(document.getElementById('modalProfileSelect').value);
-                if (selectedIndex < 0) {
-                    alert('Please create a profile first');
-                    return;
-                }
-
-                const profileUpdate = { ...customProfileData, enabled: true, setActive: true };
-                if (customProfileData && customProfileData.mode === 1) {
-                    profileUpdate.wakeHour = parseInt(document.getElementById('modalWakeHour').value);
-                    profileUpdate.wakeMinute = parseInt(document.getElementById('modalWakeMin').value);
-                }
-                await apiFetch(API + '/api/profile', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(profileUpdate)
-                });
+            if (!setupReady) return;
+            const el = name => document.getElementById(name);
+            const fields = ['modalWakeHour', 'modalWakeMin'];
+            if (el('modalAlarmEnabled').checked) fields.push('modalAlarmPreMin', 'modalAlarmTemp');
+            if (fields.some(name => !el(name).reportValidity() || el(name).value === '')) return;
+            const setup = {
+                custom: sleepModalProfile === 'custom', profileIndex: Number(el('modalProfileSelect').value),
+                target: Number(el('modalTempSlider').value), preWarm: el('modalPreWarm').checked,
+                wakeHour: Number(el('modalWakeHour').value), wakeMinute: Number(el('modalWakeMin').value),
+                alarmEnabled: el('modalAlarmEnabled').checked, alarmTarget: el('modalAlarmTemp').value && el('modalAlarmTemp').validity.valid
+                    ? Number(el('modalAlarmTemp').value) : Number(el('modalTempSlider').value),
+                preMinutes: el('modalAlarmPreMin').validity.valid ? Number(el('modalAlarmPreMin').value) : 0
+            };
+            el('startNightBtn').disabled = true;
+            try {
+                await postJson('/api/mode', {mode: 1, setup});
+                closeSleepModal();
+                fetchStatus();
+            } catch (e) {
+                el('sleepNotice').textContent = e.message;
+                updateProfileSummary();
             }
-
-            // 2. Set thermal alarm
-            const alarmEnabled = document.getElementById('modalAlarmEnabled').checked;
-            const alarmHour = parseInt(document.getElementById('modalWakeHour').value);
-            const alarmMin = parseInt(document.getElementById('modalWakeMin').value);
-            const alarmTemp = parseFloat(document.getElementById('modalAlarmTemp').value);
-
-            await apiFetch(API + '/api/alarm', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    enabled: alarmEnabled,
-                    hour: alarmHour,
-                    minute: alarmMin,
-                    target: alarmTemp
-                })
-            });
-
-            // 3. Start the system
-            const preWarm = sleepModalProfile === 'custom' && document.getElementById('modalPreWarm').checked;
-            const inBed = sleepModalProfile !== 'steady' && !preWarm;
-            await apiFetch(API + '/api/mode', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mode: 1, preWarm: preWarm, inBed: inBed })
-            });
-
-            closeSleepModal();
-            fetchStatus();
         }
 
         // Modal slider event
@@ -1042,11 +1209,13 @@ static const char index_html[] PROGMEM = R"rawliteral(
         // Profile Editor Modal functions
         function openProfileEditorModal() {
             document.getElementById('profileEditorModal').style.display = 'flex';
-            fetchProfile();
+            openEditorSlot();
             setTimeout(() => drawProfilePreview(), 100);
         }
 
         function closeProfileEditorModal() {
+            ++editorRequest;
+            editorReady = false;
             document.getElementById('profileEditorModal').style.display = 'none';
         }
 
@@ -1219,38 +1388,134 @@ static const char index_html[] PROGMEM = R"rawliteral(
             });
         }
 
-        async function fetchProfiles() {
-            try {
-                const res = await apiFetch(API + '/api/profiles');
-                const data = await res.json();
-                allProfiles = (data.profiles || []).filter(p => p.index !== undefined);
+        function setEditorReady(ready) {
+            editorReady = ready;
+            document.getElementById('saveProfileBtn').disabled = !ready;
+            document.getElementById('copyProfileBtn').disabled = !ready;
+            document.getElementById('profileEditorModal').querySelector('.modal-body').inert = !ready;
+        }
 
-                // Update profile selector dropdown
+        async function openEditorSlot(preferredIndex) {
+            const id = ++editorRequest;
+            setEditorReady(false);
+            try {
+                const data = await (await apiFetch(API + '/api/profiles')).json();
+                if (id !== editorRequest) return;
+                allProfiles = data.profiles;
                 const select = document.getElementById('profileSelect');
-                select.innerHTML = '';
-                allProfiles.forEach(p => {
-                    const opt = document.createElement('option');
-                    opt.value = p.index;
-                    opt.textContent = p.name + (p.pointCount > 0 ? ' (' + p.pointCount + ' pts)' : ' (empty)');
-                    select.appendChild(opt);
-                });
+                select.replaceChildren(...allProfiles.map(p => new Option(p.name +
+                    (p.pointCount ? ' (' + p.pointCount + ' pts)' : ' (empty)'), p.index)));
+                const slot = preferredIndex ?? (data.lastNight.custom ? data.lastNight.profileIndex : data.activeIndex);
+                select.value = slot;
+                await loadProfile(slot);
             } catch (e) {
-                console.error('Profiles fetch failed:', e);
+                if (id === editorRequest) alert('Could not load profiles. ' + e.message);
+            }
+        }
+
+        function renderProfileCopySources() {
+            const select = document.getElementById('profileCopySource');
+            if (!select) return;
+
+            select.innerHTML = '';
+            allProfiles.forEach(p => {
+                if (p.index === customProfile.index || p.pointCount === 0) return;
+                const opt = document.createElement('option');
+                opt.value = p.index;
+                opt.textContent = p.name + ' (' + p.pointCount + ' pts)';
+                select.appendChild(opt);
+            });
+
+            if (select.options.length === 0) {
+                const opt = document.createElement('option');
+                opt.value = '-1';
+                opt.textContent = 'No configured source profiles';
+                select.appendChild(opt);
+            }
+        }
+
+        function buildCopyProfileName(sourceName, targetIndex) {
+            const suffix = ' Copy';
+            const fallback = 'Profile ' + (targetIndex + 1);
+            const base = (sourceName || fallback).trim() || fallback;
+            const maxBaseLen = PROFILE_NAME_MAX - suffix.length;
+            return base.substring(0, maxBaseLen).trim() + suffix;
+        }
+
+        function valueOrDefault(value, fallback) {
+            return value === undefined || value === null ? fallback : value;
+        }
+
+        async function copyProfileIntoSelected() {
+            if (!editorReady) return;
+            const sourceSelect = document.getElementById('profileCopySource');
+            const sourceIndex = parseInt(sourceSelect.value);
+            const targetIndex = parseInt(document.getElementById('profileSelect').value);
+
+            if (isNaN(sourceIndex) || sourceIndex < 0) {
+                alert('Select a configured source profile first.');
+                return;
+            }
+            if (sourceIndex === targetIndex) {
+                alert('Choose a different destination profile.');
+                return;
+            }
+
+            const target = allProfiles.find(p => p.index === targetIndex);
+            if (target && target.pointCount > 0) {
+                const ok = confirm('Replace "' + target.name + '" with a copy of the selected profile?');
+                if (!ok) return;
+            }
+
+            setEditorReady(false);
+            const id = ++editorRequest;
+            try {
+                const res = await apiFetch(API + '/api/profile?index=' + sourceIndex);
+                const source = await res.json();
+                if (id !== editorRequest) return;
+                const copied = {
+                    index: targetIndex,
+                    name: buildCopyProfileName(source.name, targetIndex),
+                    enabled: false,
+                    mode: valueOrDefault(source.mode, 0),
+                    bedtimeHour: valueOrDefault(source.bedtimeHour, 22),
+                    bedtimeMinute: valueOrDefault(source.bedtimeMinute, 0),
+                    wakeHour: valueOrDefault(source.wakeHour, 7),
+                    wakeMinute: valueOrDefault(source.wakeMinute, 0),
+                    points: (source.points || []).map(p => ({ time: p.time, temp: p.temp }))
+                };
+
+                await apiFetch(API + '/api/profile', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(copied)
+                });
+
+                if (id !== editorRequest) return;
+                await openEditorSlot(targetIndex);
+                alert('Copied "' + source.name + '" into "' + copied.name + '".');
+            } catch (e) {
+                console.error('Profile copy failed:', e);
+                if (id === editorRequest) { setEditorReady(true); alert('Profile copy failed. ' + e.message); }
             }
         }
 
         async function loadProfile(index) {
+            const id = ++editorRequest;
+            setEditorReady(false);
             try {
                 const res = await apiFetch(API + '/api/profile?index=' + index);
                 const data = await res.json();
 
-                customProfile.index = data.index || 0;
-                customProfile.name = data.name || 'Profile ' + (data.index + 1);
-                customProfile.mode = data.mode || 0;
-                customProfile.bedtimeHour = data.bedtimeHour || 22;
-                customProfile.bedtimeMinute = data.bedtimeMinute || 0;
-                customProfile.wakeHour = data.wakeHour || 7;
-                customProfile.wakeMinute = data.wakeMinute || 0;
+                if (id !== editorRequest) return;
+                if (data.index !== Number(index) || !Array.isArray(data.points)) throw new Error('Incomplete profile');
+                customProfile.index = data.index;
+                customProfile.name = data.name || 'Profile ' + (customProfile.index + 1);
+                customProfile.mode = valueOrDefault(data.mode, 0);
+                customProfile.bedtimeHour = valueOrDefault(data.bedtimeHour, 22);
+                customProfile.bedtimeMinute = valueOrDefault(data.bedtimeMinute, 0);
+                customProfile.wakeHour = valueOrDefault(data.wakeHour, 7);
+                customProfile.wakeMinute = valueOrDefault(data.wakeMinute, 0);
                 customProfile.points = (data.points || []).map(p => ({ time: p.time, temp: p.temp }));
 
                 document.getElementById('profileSelect').value = customProfile.index;
@@ -1261,77 +1526,84 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 document.getElementById('wakeMin').value = customProfile.wakeMinute;
 
                 setProfileMode(customProfile.mode);
+                renderProfileCopySources();
+                setEditorReady(true);
             } catch (e) {
-                console.error('Profile fetch failed:', e);
+                if (id === editorRequest) alert('Could not load this profile. ' + e.message);
             }
         }
 
-        async function fetchProfile() {
-            await fetchProfiles();
-            await loadProfile(0);
-        }
-
         async function saveProfile() {
+            if (!editorReady || customProfile.index !== Number(document.getElementById('profileSelect').value)) return;
+            const clear = !customProfile.points.length && allProfiles.some(p => p.index === customProfile.index && p.pointCount);
+            if (clear && !confirm('Remove every temperature point from this profile?')) return;
             customProfile.name = document.getElementById('profileName').value || ('Profile ' + (customProfile.index + 1));
             customProfile.bedtimeHour = parseInt(document.getElementById('bedtimeHour').value);
             customProfile.bedtimeMinute = parseInt(document.getElementById('bedtimeMin').value);
             customProfile.wakeHour = parseInt(document.getElementById('wakeHour').value);
             customProfile.wakeMinute = parseInt(document.getElementById('wakeMin').value);
 
-            await apiFetch(API + '/api/profile', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    index: customProfile.index,
-                    name: customProfile.name,
-                    enabled: true,
-                    mode: customProfile.mode,
-                    bedtimeHour: customProfile.bedtimeHour,
-                    bedtimeMinute: customProfile.bedtimeMinute,
-                    wakeHour: customProfile.wakeHour,
-                    wakeMinute: customProfile.wakeMinute,
-                    points: customProfile.points
-                })
-            });
-
-            // Refresh profiles list to update dropdown
-            await fetchProfiles();
-            alert('Profile "' + customProfile.name + '" saved!');
+            setEditorReady(false);
+            const id = ++editorRequest;
+            try {
+                await postJson('/api/profile', { ...customProfile, enabled: true, clearPoints: clear });
+                if (id === editorRequest) closeProfileEditorModal();
+            } catch (e) {
+                if (id === editorRequest) { setEditorReady(true); alert('Profile save failed. ' + e.message); }
+            }
         }
 
         async function saveWifi() {
-            await apiFetch(API + '/api/wifi', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    ssid: document.getElementById('wifiSsid').value,
-                    password: document.getElementById('wifiPass').value
-                })
-            });
-            alert('WiFi credentials saved. Device will restart...');
+            try {
+                await apiFetch(API + '/api/wifi', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ssid: document.getElementById('wifiSsid').value,
+                        password: document.getElementById('wifiPass').value
+                    })
+                });
+                alert('WiFi credentials saved. Device will restart...');
+            } catch (e) {
+                alert(e.message);
+            }
         }
 
         async function factoryReset() {
-            if (confirm('This will erase all settings. Continue?')) {
-                await apiFetch(API + '/api/reset', { method: 'POST' });
-                alert('Factory reset complete. Device will restart...');
+            try {
+                if (confirm('This will erase all settings. Continue?')) {
+                    await apiFetch(API + '/api/reset', { method: 'POST' });
+                    alert('Factory reset complete. Device will restart...');
+                }
+            } catch (e) {
+                alert(e.message);
             }
         }
 
         async function saveTimezone() {
-            const tz = document.getElementById('timezone').value;
-            await apiFetch(API + '/api/settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ timezone: tz })
-            });
-            alert('Timezone saved!');
+            try {
+                const tz = document.getElementById('timezone').value;
+                await apiFetch(API + '/api/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ timezone: tz })
+                });
+                alert('Timezone saved!');
+            } catch (e) {
+                alert(e.message);
+            }
         }
 
-        async function fetchSettings() {
+        let settingsRequest = 0;
+        async function fetchSettings(opening = false) {
+            const save = document.getElementById('saveSettingsBtn');
+            const modal = document.getElementById('settingsModal');
+            if (!opening && modal.style.display !== 'none' && !save.disabled) return;
+            const generation = ++settingsRequest;
             try {
                 const res = await apiFetch(API + '/api/settings');
                 const data = await res.json();
+                if (generation !== settingsRequest) return;
                 if (data.pid) {
                     document.getElementById('pidKp').value = data.pid.kp;
                     document.getElementById('pidKi').value = data.pid.ki;
@@ -1341,18 +1613,17 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     document.getElementById('timezone').value = data.timezone;
                 }
                 if (data.alarm) {
-                    document.getElementById('settingAlarmPreMin').value = data.alarm.preMinutes || 20;
-                    document.getElementById('settingAlarmShutoffMin').value = data.alarm.shutoffMinutes || 30;
+                    document.getElementById('settingAlarmPreMin').value = valueOrDefault(data.alarm.preMinutes, 20);
+                    document.getElementById('settingAlarmShutoffMin').value = valueOrDefault(data.alarm.shutoffMinutes, 30);
                     document.getElementById('settingAlarmPinEnabled').checked = data.alarm.pinEnabled || false;
                     document.getElementById('settingAlarmPinDuration').value = data.alarm.pinDuration || 60;
-                    document.getElementById('settingAlarmPinSnooze').value = data.alarm.pinSnooze || 5;
                 }
                 if (data.session) {
                     document.getElementById('settingAutoShutoffHrs').value = data.session.autoShutoffHours || 12;
                 }
                 if (data.tempLimits) {
-                    const tMin = data.tempLimits.min || 5;
-                    const tMax = data.tempLimits.max || 40;
+                    const tMin = valueOrDefault(data.tempLimits.min, 5);
+                    const tMax = valueOrDefault(data.tempLimits.max, 40);
                     document.getElementById('settingTempMin').value = tMin;
                     document.getElementById('settingTempMax').value = tMax;
                     currentTempLimits = { min: tMin, max: tMax };
@@ -1362,6 +1633,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     if (parseFloat(slider.value) > tMax) { slider.value = tMax; document.getElementById('modalTempValue').textContent = tMax.toFixed(1) + '°C'; }
                     document.getElementById('modalAlarmTemp').min = tMin;
                     document.getElementById('modalAlarmTemp').max = tMax;
+                }
+                if (data.safetyTempLimits) {
+                    document.getElementById('settingSafetyTempMin').value = valueOrDefault(data.safetyTempLimits.min, 5);
+                    document.getElementById('settingSafetyTempMax').value = valueOrDefault(data.safetyTempLimits.max, 45);
                 }
                 if (data.pumpSafetyBypassed !== undefined) {
                     document.getElementById('settingPumpSafetyBypass').checked = data.pumpSafetyBypassed;
@@ -1373,17 +1648,21 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     document.getElementById('settingPumpRunoffSec').value = data.pump.runoffSeconds || 30;
                 }
                 if (data.control) {
-                    document.getElementById('settingSwitchover').value = (data.control.switchover || 2.5).toFixed(1);
-                    document.getElementById('settingFFHeat').value = (data.control.ffHeat || 0).toFixed(1);
-                    document.getElementById('settingFFCool').value = (data.control.ffCool || 0).toFixed(1);
-                    document.getElementById('settingAmbient').value = (data.control.ambient || 20).toFixed(1);
-                    document.getElementById('settingBodyHeat').value = (data.control.bodyHeat || 14).toFixed(1);
-                    document.getElementById('settingIntegralClamp').value = Math.round((data.control.integralClamp || 0.3) * 100);
+                    document.getElementById('settingSwitchover').value = valueOrDefault(data.control.switchover, 2.5).toFixed(1);
+                    document.getElementById('settingFFHeat').value = valueOrDefault(data.control.ffHeat, 0).toFixed(1);
+                    document.getElementById('settingFFCool').value = valueOrDefault(data.control.ffCool, 0).toFixed(1);
+                    document.getElementById('settingAmbient').value = valueOrDefault(data.control.ambient, 20).toFixed(1);
+                    document.getElementById('settingBodyHeat').value = valueOrDefault(data.control.bodyHeat, 14).toFixed(1);
+                    document.getElementById('settingIntegralClamp').value = Math.round(valueOrDefault(data.control.integralClamp, 0.3) * 100);
                 }
+                save.disabled = false;
             } catch (e) {
                 console.error('Settings fetch failed:', e);
             }
-            // Fetch sensors separately
+            await fetchSensors();
+        }
+
+        async function fetchSensors() {
             try {
                 const sRes = await apiFetch(API + '/api/sensors');
                 const sList = await sRes.json();
@@ -1396,7 +1675,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     let sel = '<select onchange="setSensorRole(&quot;'+s.addr+'&quot;,this.value)" style="background:#2a1a0e;color:#d4c4b0;border:1px solid #5a3e2e;border-radius:4px;padding:2px 4px">';
                     roleOpts.forEach((r,i) => { sel += '<option value="'+r+'"'+(s.role===r?' selected':'')+'>'+roleLabels[i]+'</option>'; });
                     sel += '</select>';
-                    const temp = s.connected ? s.temperature.toFixed(1)+'°C' : 'disconnected';
+                    const temp = s.connected && Number.isFinite(s.temperature) ? s.temperature.toFixed(1)+'°C' : 'disconnected';
                     html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #3d2c1f">';
                     html += '<span style="font-family:monospace;font-size:11px">'+s.addr+'</span>';
                     html += '<span style="margin:0 8px">'+temp+'</span>';
@@ -1524,13 +1803,13 @@ static const char index_html[] PROGMEM = R"rawliteral(
             if (bodyHeatEst !== null) {
                 msg += '<br>Body heat offset: ' + bodyHeatEst.toFixed(1) + 'C';
             }
-            msg += '<br><button class="btn" style="font-size:11px;padding:4px 12px;margin-top:6px" onclick="applyFFCalib(' + heatGain.toFixed(2) + ',' + coolGain.toFixed(2) + ',' + (bodyHeatEst !== null ? bodyHeatEst.toFixed(2) : 'null') + ')">Apply</button>';
+            msg += '<br><button class="btn" style="font-size:11px;padding:4px 12px;margin-top:6px" onclick="applyFFCalib(' + (heat.n ? heatGain.toFixed(2) : 'null') + ',' + (cool.n ? coolGain.toFixed(2) : 'null') + ',' + (bodyHeatEst !== null ? bodyHeatEst.toFixed(2) : 'null') + ')">Apply</button>';
             result.innerHTML = msg;
         }
 
         function applyFFCalib(heat, cool, bodyHeat) {
-            document.getElementById('settingFFHeat').value = heat.toFixed(1);
-            document.getElementById('settingFFCool').value = cool.toFixed(1);
+            if (heat !== null) document.getElementById('settingFFHeat').value = heat.toFixed(1);
+            if (cool !== null) document.getElementById('settingFFCool').value = cool.toFixed(1);
             if (bodyHeat !== null) {
                 document.getElementById('settingBodyHeat').value = bodyHeat.toFixed(1);
             }
@@ -1576,13 +1855,19 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function stopFFCurve() {
+            let stopError;
             try {
                 await apiFetch(API + '/api/ffscan', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ action: 'stop' })
                 });
-            } catch(e) {}
+            } catch(e) {
+                stopError = "Stop scan failed: " + e.message;
+            } finally {
+                await pollFFScan();
+                if (stopError) document.getElementById("ffCurveStatus").textContent = stopError;
+            }
         }
 
         function startFFPoll() {
@@ -1608,7 +1893,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     status.textContent = msg;
                     banner.style.display = 'block';
                     bannerText.textContent = msg;
-                    if (!ffPollTimer) startFFPoll();
+                    if (!document.hidden && !ffPollTimer) startFFPoll();
                 } else {
                     document.getElementById('ffCurveStartBtn').style.display = 'block';
                     document.getElementById('ffCurveStopBtn').style.display = 'none';
@@ -1651,17 +1936,22 @@ static const char index_html[] PROGMEM = R"rawliteral(
         }
 
         async function setSensorRole(addr, role) {
-            await apiFetch(API + '/api/sensors', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ addr: addr, role: role })
-            });
-            fetchSettings();
+            try {
+                await apiFetch(API + '/api/sensors', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ addr: addr, role: role })
+                });
+                fetchSensors();
+            } catch (e) {
+                alert(e.message);
+            }
         }
 
         // Settings modal functions
         function openSettingsModal() {
-            fetchSettings();
+            document.getElementById('saveSettingsBtn').disabled = true;
+            fetchSettings(true);
             document.getElementById('settingsModal').style.display = 'flex';
         }
 
@@ -1669,47 +1959,61 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('settingsModal').style.display = 'none';
         }
 
+        async function reinitializeStorage() {
+            if (!confirm('Erase all saved recordings and history on this partition and restart?')) return;
+            try { await apiFetch('/api/storage/format', {method:'POST'}); }
+            catch (e) { alert(e.message); }
+        }
+
         async function saveAllSettings() {
-            await apiFetch(API + '/api/settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    pid: {
-                        kp: parseFloat(document.getElementById('pidKp').value),
-                        ki: parseFloat(document.getElementById('pidKi').value),
-                        kd: parseFloat(document.getElementById('pidKd').value)
-                    },
-                    alarm: {
-                        preMinutes: parseInt(document.getElementById('settingAlarmPreMin').value),
-                        shutoffMinutes: parseInt(document.getElementById('settingAlarmShutoffMin').value),
-                        pinEnabled: document.getElementById('settingAlarmPinEnabled').checked,
-                        pinDuration: parseInt(document.getElementById('settingAlarmPinDuration').value),
-                        pinSnooze: parseInt(document.getElementById('settingAlarmPinSnooze').value)
-                    },
-                    session: {
-                        autoShutoffHours: parseInt(document.getElementById('settingAutoShutoffHrs').value)
-                    },
-                    tempLimits: {
-                        min: parseFloat(document.getElementById('settingTempMin').value),
-                        max: parseFloat(document.getElementById('settingTempMax').value)
-                    },
-                    pumpSafetyBypassed: document.getElementById('settingPumpSafetyBypass').checked,
-                    peltierSwapped: document.getElementById('settingPeltierSwap').checked,
-                    pump: {
-                        runoffSeconds: parseInt(document.getElementById('settingPumpRunoffSec').value)
-                    },
-                    control: {
-                        switchover: parseFloat(document.getElementById('settingSwitchover').value),
-                        ffHeat: parseFloat(document.getElementById('settingFFHeat').value),
-                        ffCool: parseFloat(document.getElementById('settingFFCool').value),
-                        ambient: parseFloat(document.getElementById('settingAmbient').value),
-                        bodyHeat: parseFloat(document.getElementById('settingBodyHeat').value),
-                        integralClamp: parseInt(document.getElementById('settingIntegralClamp').value) / 100
-                    }
-                })
-            });
-            closeSettingsModal();
-            alert('Settings saved!');
+            if (document.getElementById('saveSettingsBtn').disabled) return;
+            try {
+                await apiFetch(API + '/api/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pid: {
+                            kp: parseFloat(document.getElementById('pidKp').value),
+                            ki: parseFloat(document.getElementById('pidKi').value),
+                            kd: parseFloat(document.getElementById('pidKd').value)
+                        },
+                        alarm: {
+                            preMinutes: parseInt(document.getElementById('settingAlarmPreMin').value),
+                            shutoffMinutes: parseInt(document.getElementById('settingAlarmShutoffMin').value),
+                            pinEnabled: document.getElementById('settingAlarmPinEnabled').checked,
+                            pinDuration: parseInt(document.getElementById('settingAlarmPinDuration').value),
+                        },
+                        session: {
+                            autoShutoffHours: parseInt(document.getElementById('settingAutoShutoffHrs').value)
+                        },
+                        tempLimits: {
+                            min: parseFloat(document.getElementById('settingTempMin').value),
+                            max: parseFloat(document.getElementById('settingTempMax').value)
+                        },
+                        safetyTempLimits: {
+                            min: parseFloat(document.getElementById('settingSafetyTempMin').value),
+                            max: parseFloat(document.getElementById('settingSafetyTempMax').value)
+                        },
+                        pumpSafetyBypassed: document.getElementById('settingPumpSafetyBypass').checked,
+                        peltierSwapped: document.getElementById('settingPeltierSwap').checked,
+                        pump: {
+                            runoffSeconds: parseInt(document.getElementById('settingPumpRunoffSec').value)
+                        },
+                        control: {
+                            switchover: parseFloat(document.getElementById('settingSwitchover').value),
+                            ffHeat: parseFloat(document.getElementById('settingFFHeat').value),
+                            ffCool: parseFloat(document.getElementById('settingFFCool').value),
+                            ambient: parseFloat(document.getElementById('settingAmbient').value),
+                            bodyHeat: parseFloat(document.getElementById('settingBodyHeat').value),
+                            integralClamp: parseInt(document.getElementById('settingIntegralClamp').value) / 100
+                        }
+                    })
+                });
+                closeSettingsModal();
+                alert('Settings saved!');
+            } catch (e) {
+                alert(e.message);
+            }
         }
 
         // Current temperature limits (updated from settings, used by sliders)
@@ -1725,6 +2029,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.querySelectorAll('.chart-range-btn').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
             drawChart();
+            drawAmbientChart();
         }
 
         function drawAmbientChart() {
@@ -2058,13 +2363,14 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         // --- System Log ---
         let logNextIndex = 0;
+        let liveLogBoot = null;
         let logFilter = -1;  // -1 = all
         const logLevels = ['INF', 'WRN', 'ERR'];
         const logClasses = ['log-info', 'log-warn', 'log-error'];
 
         function setLogFilter(level, btn) {
             logFilter = level;
-            document.querySelectorAll('.log-controls button:not(:last-of-type)').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('.log-controls button[onclick^="setLogFilter"]').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
             // Re-apply filter to existing entries
             document.querySelectorAll('.log-entry').forEach(el => {
@@ -2077,47 +2383,46 @@ static const char index_html[] PROGMEM = R"rawliteral(
             document.getElementById('logArea').innerHTML = '';
         }
 
-        async function showPersistentLogs() {
+        async function showCrashHistory() {
+            const area = document.getElementById('crashHistory');
+            area.textContent = 'Loading crash history…';
             try {
-                const res = await apiFetch(API + '/api/logs/persistent');
-                const entries = await res.json();
-                const area = document.getElementById('logArea');
-                if (entries.length === 0) {
-                    const div = document.createElement('div');
-                    div.className = 'log-entry log-info';
-                    div.innerHTML = '<span class="log-level">INF</span>No persistent logs';
-                    area.insertBefore(div, area.firstChild);
-                    return;
+                const res = await apiFetch(API + '/api/logs/report');
+                const report = await res.json();
+                const lines = [];
+                const date = epoch => new Date(epoch * 1000).toLocaleString();
+                const hex = n => '0x' + Number(n).toString(16);
+                for (const b of [...report.boots].reverse()) {
+                    lines.push('Boot ' + b.boot + ' · ' + b.reason + (b.startEpoch ? ' · ' + date(b.startEpoch) : ''));
+                    const p = b.previousObservation;
+                    if (p) lines.push('  Last sample from boot ' + p.boot + ' at +' + formatLogTime(p.uptimeSeconds * 1000)
+                        + ' · session ' + (p.sessionOn ? 'on' : 'off') + ' · free heap ' + p.freeHeap + ' B (minimum ' + p.minFreeHeap + ' B)');
                 }
-                // Insert separator
-                const sep = document.createElement('div');
-                sep.className = 'log-entry';
-                sep.style.cssText = 'color:#f5a623;border-bottom:1px solid #5a3e2e;padding:4px 0';
-                sep.textContent = '--- Persistent logs (WARN/ERROR across reboots) ---';
-                area.insertBefore(sep, area.firstChild);
-                // Insert entries oldest-first after separator
-                let insertAfter = sep;
-                entries.forEach(e => {
-                    const div = document.createElement('div');
-                    div.className = 'log-entry ' + logClasses[e.l];
-                    div.dataset.level = e.l;
-                    div.innerHTML = '<span class="log-time">B' + e.b + ' ' + formatLogTime(e.t) + '</span><span class="log-level">' + logLevels[e.l] + '</span>' + e.m.replace(/</g,'&lt;');
-                    if (logFilter !== -1 && e.l !== logFilter) div.style.display = 'none';
-                    insertAfter.after(div);
-                    insertAfter = div;
-                });
-                // End separator
-                const end = document.createElement('div');
-                end.className = 'log-entry';
-                end.style.cssText = 'color:#f5a623;border-bottom:1px solid #5a3e2e;padding:4px 0';
-                end.textContent = '--- End persistent logs ---';
-                insertAfter.after(end);
-            } catch (e) { console.error('Persistent log fetch failed:', e); }
+                const panic = report.lastPanic;
+                if (panic) {
+                    lines.push('', 'Latest stored panic · ' + panic.task + ' · PC ' + hex(panic.pc)
+                        + ' · exception ' + panic.exceptionCause + ' at ' + hex(panic.faultAddress),
+                        'Firmware ELF ' + panic.firmwareElf, 'Backtrace ' + panic.backtrace.map(hex).join(' ')
+                        + (panic.backtraceCorrupt ? ' (incomplete)' : ''));
+                } else if (!report.panicStorageError) lines.push('', 'No stored panic backtrace.');
+                lines.push('', 'Persistent events');
+                for (const e of [...report.events].reverse()) {
+                    const when = e.epoch ? date(e.epoch) : '+' + formatLogTime(e.t);
+                    lines.push((e.legacy ? 'Older boot ' : 'Boot ') + e.b + ' · ' + when + ' · ' + logLevels[e.l] + ' ' + e.m);
+                }
+                if (!report.events.length) lines.push('No saved events.');
+                for (const key of ['bootStorageError', 'eventStorageError', 'panicStorageError']) {
+                    if (report[key]) lines.push(report[key]);
+                }
+                area.textContent = lines.join('\n');
+            } catch (e) {
+                area.textContent = 'Could not load crash history. ' + e.message;
+            }
         }
 
         function formatLogTime(ms) {
             const s = Math.floor(ms / 1000);
-            const h = Math.floor(s / 3600) % 24;
+            const h = Math.floor(s / 3600);
             const m = Math.floor(s / 60) % 60;
             const sec = s % 60;
             return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' + String(sec).padStart(2,'0');
@@ -2130,6 +2435,13 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 const data = await res.json();
                 const area = document.getElementById('logArea');
                 const autoScroll = document.getElementById('logAutoScroll').checked;
+                if (liveLogBoot !== null && liveLogBoot !== data.boot) {
+                    area.replaceChildren();
+                    liveLogBoot = data.boot;
+                    logNextIndex = 0;
+                    return;
+                }
+                liveLogBoot = data.boot;
 
                 data.logs.forEach(entry => {
                     const div = document.createElement('div');
@@ -2153,19 +2465,22 @@ static const char index_html[] PROGMEM = R"rawliteral(
 
         // Stagger initial requests to avoid exhausting ESP connection pool
         fetchStatus();
-        setTimeout(fetchHistory, 500);
-        setTimeout(fetchSettings, 1000);
-        setTimeout(fetchLogs, 1500);
-        setTimeout(pollFFScan, 2000);  // Check if scan is running on page load
+        pollTimeouts.push(setTimeout(fetchHistory, 500));
+        pollTimeouts.push(setTimeout(fetchSettings, 1000));
+        pollTimeouts.push(setTimeout(fetchLogs, 1500));
+        pollTimeouts.push(setTimeout(pollFFScan, 2000));  // Check if scan is running on page load
 
         // --- Saved Sessions ---
-        async function fetchSessions() {
+        function fetchSessions() { return guardedFetch('sessions', loadSessions); }
+        async function loadSessions() {
             try {
                 const res = await apiFetch(API + '/api/sessions');
                 const data = await res.json();
                 const el = document.getElementById('sessionList');
+                document.getElementById('recordingError').textContent = data.error || '';
                 if (!data.slots) { el.textContent = 'Error loading sessions'; return; }
                 let html = '';
+                recordingRevision = data.revision;
                 let hasAny = false;
                 data.slots.forEach(s => {
                     if (s.empty) return;
@@ -2177,7 +2492,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     const mins = dur % 60;
                     const durStr = hrs > 0 ? hrs + 'h ' + mins + 'm' : mins + 'm';
                     html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #3d2c1f">';
-                    html += '<span><b>Slot ' + s.slot + '</b> &mdash; ' + label + ' (' + durStr + ', ' + s.entries + ' pts)</span>';
+                    html += '<span><b>Slot ' + s.slot + '</b> &mdash; ' + label + ' (' + durStr + ', ' + s.entries + ' pts)' + (s.partial ? ' · partial recording' : '') + '</span>';
                     html += '<span>';
                     html += '<button class="btn" style="font-size:11px;padding:3px 8px;margin-left:4px" onclick="exportSession(' + s.slot + ',\'json\')">JSON</button>';
                     html += '<button class="btn" style="font-size:11px;padding:3px 8px;margin-left:4px" onclick="exportSession(' + s.slot + ',\'csv\')">CSV</button>';
@@ -2186,7 +2501,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 });
                 if (!hasAny) html = '<span style="color:#a89080">No saved sessions yet. Sessions auto-save when stopped.</span>';
                 el.innerHTML = html;
-            } catch (e) { console.error('Sessions fetch failed:', e); }
+            } catch (e) { if (e.name !== 'AbortError') document.getElementById('sessionList').textContent = 'Could not load saved sessions. ' + e.message; }
         }
 
         async function exportSession(slot, fmt) {
@@ -2199,7 +2514,7 @@ static const char index_html[] PROGMEM = R"rawliteral(
                     const dt = (data.intervalMs || 30000) / 1000;
                     data.data.forEach((d, i) => {
                         const pwr = d.p || 0;
-                        csv += (i * dt) + ',' + (d.t !== null ? d.t : '') + ',' + d.g + ',' + pwr + ',' + d.o + ',' + (d.a !== undefined ? d.a : '') + '\n';
+                        csv += (d.s ?? i * dt) + ',' + (d.t !== null ? d.t : '') + ',' + d.g + ',' + pwr + ',' + d.o + ',' + (d.a !== undefined ? d.a : '') + '\n';
                     });
                     content = csv;
                     mime = 'text/csv';
@@ -2213,8 +2528,10 @@ static const char index_html[] PROGMEM = R"rawliteral(
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);
                 a.download = filename;
+                document.body.appendChild(a);
                 a.click();
-                URL.revokeObjectURL(a.href);
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(a.href), 60000);
             } catch (e) { alert('Export failed: ' + e.message); }
         }
 
@@ -2229,9 +2546,6 @@ static const char index_html[] PROGMEM = R"rawliteral(
         // Initial draw of charts (will show "Collecting data..." until data arrives)
         setTimeout(() => { drawChart(); drawAmbientChart(); }, 100);
 
-        // Load saved sessions
-        setTimeout(fetchSessions, 1500);
-
         // Store interval IDs for cleanup on page hide/reload
         pollIntervals.push(setInterval(fetchStatus, 2000));
         pollIntervals.push(setInterval(fetchHistory, 60000));
@@ -2244,12 +2558,8 @@ static const char index_html[] PROGMEM = R"rawliteral(
 )rawliteral";
 
 void web_server_init(void) {
-    // Load configurable auto-shutoff from storage
-    uint8_t hours = storage_get_auto_shutoff_hours();
-    autoShutoffMs = (unsigned long)hours * 3600000UL;
-
     setupRoutes();
-    sys_log(LOG_INFO, "WebServer initialized (auto-shutoff %uh)", hours);
+    sys_log(LOG_INFO, "WebServer initialized");
 }
 
 void web_server_start(void) {
@@ -2272,6 +2582,66 @@ bool web_server_is_running(void) {
     return serverRunning;
 }
 
+static std::atomic<uint32_t> restartAt{0};
+static void scheduleRestart() {
+    uint32_t deadline = millis() + 1000;
+    restartAt = deadline ? deadline : 1;
+}
+void web_server_loop() {
+    const uint32_t deadline = restartAt.load();
+    if (deadline && int32_t(millis() - deadline) >= 0) {
+        actuators_emergency_stop();
+        ESP.restart();
+    }
+}
+
+// Parse a complete request once. ESPAsyncWebServer releases _tempObject on disconnect.
+using JsonPost = void (*)(AsyncWebServerRequest*, JsonVariantConst);
+static void jsonPost(const char* path, JsonPost action, bool array = false) {
+    server.on(path, HTTP_POST, [action, array](AsyncWebServerRequest* request) {
+        size_t len = request->contentLength();
+        if (len > 4096) { request->send(413); return; }
+        auto* received = static_cast<size_t*>(request->_tempObject);
+        JsonDocument doc;
+        if (!received || *received != len ||
+            deserializeJson(doc, reinterpret_cast<const char*>(received + 1), len) ||
+            !(array ? doc.is<JsonArray>() : doc.is<JsonObject>())) {
+            request->send(400, "application/json", "{\"error\":\"Invalid or incomplete JSON\"}");
+            return;
+        }
+        action(request, doc.as<JsonVariantConst>());
+    }, nullptr, [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t offset, size_t total) {
+        if (!total || total != r->contentLength() || total > 4096 || offset > total || len > total - offset) return;
+        if (!offset && !r->_tempObject) r->_tempObject = calloc(1, sizeof(size_t) + total);
+        auto* received = static_cast<size_t*>(r->_tempObject);
+        if (received && *received == offset) {
+            memcpy(reinterpret_cast<uint8_t*>(received + 1) + offset, data, len);
+            *received += len;
+        }
+    });
+}
+
+static void sendStream(AsyncWebServerRequest* request, HistoryStream stream) {
+    request->send(request->beginChunkedResponse("application/json",
+        [stream](uint8_t* buffer, size_t length, size_t) mutable { return stream.read(buffer, length); }));
+}
+
+static void sendLogJson(AsyncWebServerRequest* request, JsonDocument& doc) {
+    if (doc.overflowed()) {
+        request->send(503, "application/json", "{\"error\":\"Not enough memory to read diagnostics\"}");
+        return;
+    }
+    const size_t length = measureJson(doc);
+    auto* response = request->beginResponseStream("application/json", length + 1);
+    if (!response || serializeJson(doc, *response) != length) {
+        delete response;
+        request->send(503, "application/json", "{\"error\":\"Not enough memory to send diagnostics\"}");
+        return;
+    }
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+}
+
 static void setupRoutes(void) {
     // Serve main page directly from PROGMEM (flash) without heap copy.
     // send_P() streams the content in chunks, avoiding a ~50KB heap allocation
@@ -2284,177 +2654,97 @@ static void setupRoutes(void) {
     server.on("/api/status", HTTP_GET, handleGetStatus);
 
     // API: Set target temperature
-    server.on("/api/target", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetTarget);
+    jsonPost("/api/target", handleSetTarget);
 
     // API: Set mode
-    server.on("/api/mode", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetMode);
+    jsonPost("/api/mode", handleSetMode);
 
     // API: Get schedule
     server.on("/api/schedule", HTTP_GET, handleGetSchedule);
 
     // API: Set schedule
-    server.on("/api/schedule", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetSchedule);
+    jsonPost("/api/schedule", handleSetSchedule, true);
 
     // API: Get settings
     server.on("/api/settings", HTTP_GET, handleGetSettings);
 
     // API: Set settings
-    server.on("/api/settings", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetSettings);
+    jsonPost("/api/settings", handleSetSettings);
 
     // API: Set alarm
-    server.on("/api/alarm", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetAlarm);
+    jsonPost("/api/alarm/shift", handleShiftAlarm);
+    jsonPost("/api/alarm", handleSetAlarm);
 
     // API: Set WiFi
-    server.on("/api/wifi", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetWifi);
+    jsonPost("/api/wifi", handleSetWifi);
 
     // API: Factory reset
+    server.on("/api/storage/format", HTTP_POST, [](AsyncWebServerRequest* r) {
+        if (!temp_history_mount_failed() || sleep_mode() == MODE_ON || sleep_waiting_for_clock()) { r->send(409); return; }
+        if (!temp_history_reinitialize()) { r->send(503); return; }
+        r->send(200, "application/json", "{\"success\":true}");
+        scheduleRestart();
+    });
     server.on("/api/reset", HTTP_POST, handleFactoryReset);
 
     // API: Get temperature history
     server.on("/api/history", HTTP_GET, handleGetHistory);
 
-    // API: List saved sessions
     server.on("/api/sessions", HTTP_GET, [](AsyncWebServerRequest* request) {
-        String json = "{\"slots\":[";
-        for (uint8_t i = 0; i < SESSION_SLOT_COUNT; i++) {
-            if (i > 0) json += ',';
-            SessionHeader hdr;
-            if (session_get_header(i, &hdr)) {
-                json += "{\"slot\":";
-                json += i;
-                json += ",\"epoch\":";
-                json += hdr.startEpoch;
-                json += ",\"entries\":";
-                json += hdr.entryCount;
-                json += ",\"intervalMs\":";
-                json += hdr.intervalMs;
-                json += ",\"durationMin\":";
-                json += (uint32_t)(hdr.entryCount * hdr.intervalMs / 60000);
-                json += '}';
-            } else {
-                json += "{\"slot\":";
-                json += i;
-                json += ",\"empty\":true}";
-            }
+        JsonDocument doc;
+        doc["revision"] = recording_revision();
+        auto slots = doc["slots"].to<JsonArray>();
+        if (const char* error = temp_history_mount_error()) doc["error"] = error;
+        else if (const char* error = recording_error()) doc["error"] = error;
+        for (uint8_t i = 0; i < SESSION_SLOT_COUNT; ++i) {
+            auto slot = slots.add<JsonObject>();
+            slot["slot"] = i;
+            SessionReader reader;
+            if (!session_open(i, reader)) { slot["empty"] = true; continue; }
+            slot["epoch"] = reader.header.startEpoch;
+            slot["entries"] = reader.header.entryCount;
+            slot["intervalMs"] = reader.header.intervalMs;
+            slot["durationMin"] = reader.durationSeconds / 60;
+            slot["partial"] = reader.partial;
         }
-        json += "]}";
-        request->send(200, "application/json", json);
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response);
     });
 
-    // API: Get saved session data (chunked to avoid heap exhaustion)
-    server.on("/api/session", HTTP_GET, [](AsyncWebServerRequest* request) {
-        if (!request->hasParam("slot")) {
-            request->send(400, "application/json", "{\"error\":\"Missing slot\"}");
+    jsonPost("/api/session/profile", [](AsyncWebServerRequest* r, JsonVariantConst doc) {
+        float lo, hi;
+        pid_get_temp_limits(&lo, &hi);
+        bool hasTarget = !doc["target"].isNull();
+        bool custom = doc["custom"].is<bool>() && doc["custom"].as<bool>();
+        if (!doc["custom"].is<bool>() || (custom && !doc["profileIndex"].is<uint8_t>()) ||
+            (hasTarget && (custom || !doc["target"].is<float>() ||
+             !isfinite(doc["target"].as<float>()) || doc["target"] < lo || doc["target"] > hi))) {
+            r->send(400, "application/json", "{\"error\":\"Invalid session profile\"}");
             return;
         }
-        uint8_t slot = request->getParam("slot")->value().toInt();
-        if (slot >= SESSION_SLOT_COUNT) {
+        uint8_t idx = custom ? doc["profileIndex"].as<uint8_t>() : 0;
+        bool ok = sleep_set_profile(custom, idx, hasTarget ? doc["target"].as<float>() : NAN);
+        r->send(ok ? 200 : 409, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Profile unavailable\"}");
+    });
+    server.on("/api/session", HTTP_GET | HTTP_DELETE, [](AsyncWebServerRequest* request) {
+        String value = request->hasParam("slot") ? request->getParam("slot")->value() : String();
+        if (value.length() != 1 || value[0] < '0' || value[0] >= '0' + SESSION_SLOT_COUNT) {
             request->send(400, "application/json", "{\"error\":\"Invalid slot\"}");
             return;
         }
-        SessionHeader hdr;
-        if (!session_get_header(slot, &hdr)) {
-            request->send(404, "application/json", "{\"error\":\"Slot empty\"}");
+        uint8_t slot = value[0] - '0';
+        if (request->method() == HTTP_DELETE) {
+            bool ok = session_delete(slot);
+            request->send(ok ? 200 : 409, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Could not delete recording\"}");
             return;
         }
-
-        // Capture slot in a static for the chunked callback
-        static uint8_t activeSlot;
-        static SessionHeader activeHdr;
-        static uint16_t sessionIdx;
-        static uint8_t sessionPhase;
-        activeSlot = slot;
-        activeHdr = hdr;
-
-        AsyncWebServerResponse* response = request->beginChunkedResponse(
-            "application/json",
-            [](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
-                char* buf = (char*)buffer;
-                size_t written = 0;
-
-                if (index == 0) {
-                    sessionIdx = 0;
-                    sessionPhase = 0;
-                }
-
-                // Phase 0: header
-                if (sessionPhase == 0) {
-                    int n = snprintf(buf, maxLen,
-                        "{\"epoch\":%u,\"intervalMs\":%u,\"data\":[",
-                        activeHdr.startEpoch, activeHdr.intervalMs);
-                    written += n;
-                    sessionPhase = 1;
-                }
-
-                // Phase 1: entries
-                while (sessionPhase == 1 && sessionIdx < activeHdr.entryCount && (maxLen - written) > 80) {
-                    TempHistoryEntry entry;
-                    if (!session_get_entry(activeSlot, sessionIdx, &entry)) {
-                        sessionIdx++;
-                        continue;
-                    }
-                    int pct = (int)(entry.peltierDuty * 100.0f / 255.0f + 0.5f);
-                    if (entry.peltierMode == 2) pct = -pct;
-                    else if (entry.peltierMode == 0) pct = 0;
-                    int n;
-                    if (isnan(entry.temperature)) {
-                        if (!isnan(entry.ambient)) {
-                            n = snprintf(buf + written, maxLen - written,
-                                "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
-                                sessionIdx > 0 ? "," : "", entry.target, pct, entry.occupied, entry.ambient);
-                        } else {
-                            n = snprintf(buf + written, maxLen - written,
-                                "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d}",
-                                sessionIdx > 0 ? "," : "", entry.target, pct, entry.occupied);
-                        }
-                    } else if (!isnan(entry.ambient)) {
-                        n = snprintf(buf + written, maxLen - written,
-                            "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
-                            sessionIdx > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied, entry.ambient);
-                    } else {
-                        n = snprintf(buf + written, maxLen - written,
-                            "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d}",
-                            sessionIdx > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied);
-                    }
-                    written += n;
-                    sessionIdx++;
-                }
-                if (sessionIdx >= activeHdr.entryCount && sessionPhase == 1) {
-                    sessionPhase = 2;
-                }
-
-                // Phase 2: close
-                if (sessionPhase == 2 && (maxLen - written) > 3) {
-                    memcpy(buf + written, "]}", 2);
-                    written += 2;
-                    sessionPhase = 3;
-                }
-
-                if (sessionPhase == 3) return written;
-                return written;
-            });
-        request->send(response);
-    });
-
-    // API: Delete saved session
-    server.on("/api/session", HTTP_DELETE, [](AsyncWebServerRequest* request) {
-        if (!request->hasParam("slot")) {
-            request->send(400, "application/json", "{\"error\":\"Missing slot\"}");
+        SessionReader reader;
+        if (!session_open(slot, reader)) {
+            request->send(404, "application/json", "{\"error\":\"Recording unavailable\"}");
             return;
         }
-        uint8_t slot = request->getParam("slot")->value().toInt();
-        if (slot >= SESSION_SLOT_COUNT) {
-            request->send(400, "application/json", "{\"error\":\"Invalid slot\"}");
-            return;
-        }
-        session_delete(slot);
-        request->send(200, "application/json", "{\"success\":true}");
+        sendStream(request, HistoryStream(reader));
     });
 
     // API: Get sensor list
@@ -2484,13 +2774,7 @@ static void setupRoutes(void) {
     });
 
     // API: Set sensor role
-    server.on("/api/sensors", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t, size_t) {
-            JsonDocument doc;
-            if (deserializeJson(doc, data, len)) {
-                request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-                return;
-            }
+    jsonPost("/api/sensors", [](AsyncWebServerRequest* request, JsonVariantConst doc) {
             const char* addrStr = doc["addr"] | "";
             const char* roleStr = doc["role"] | "none";
 
@@ -2514,42 +2798,59 @@ static void setupRoutes(void) {
 
     // API: Get custom profile
     // API: End pre-warm and start profile (register before /api/profile to avoid prefix match)
-    server.on("/api/profile/start", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, [](AsyncWebServerRequest* request, uint8_t*, size_t, size_t, size_t) {
-            custom_profile_end_prewarm();
-            pid_set_occupied(true);
-            request->send(200, "application/json", "{\"success\":true}");
-        });
-
-    // API: Toggle bed occupied state (for steady-temp mode)
-    server.on("/api/occupied", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t, size_t) {
-            StaticJsonDocument<64> doc;
-            if (len > 0 && deserializeJson(doc, data, len) == DeserializationError::Ok && doc["occupied"].is<bool>()) {
-                pid_set_occupied(doc["occupied"].as<bool>());
-            } else {
-                pid_set_occupied(!pid_get_occupied());
-            }
-            request->send(200, "application/json", "{\"success\":true}");
-        });
+    jsonPost("/api/profile/start", [](AsyncWebServerRequest* r, JsonVariantConst) {
+        bool ok = sleep_set_occupied(true, true);
+        r->send(ok ? 200 : 409, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Could not start profile\"}");
+    });
+    jsonPost("/api/occupied", [](AsyncWebServerRequest* r, JsonVariantConst doc) {
+        bool ok = sleep_set_occupied(doc["occupied"] | !pid_get_occupied());
+        r->send(ok ? 200 : 409, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Could not save occupancy\"}");
+    });
+    jsonPost("/api/profile/shift", [](AsyncWebServerRequest* r, JsonVariantConst doc) {
+        int delta = doc["deltaMinutes"] | 0;
+        if (!doc["deltaMinutes"].is<int>() || !delta || delta < -1440 || delta > 1440) {
+            r->send(400, "application/json", "{\"error\":\"Invalid shift\"}");
+            return;
+        }
+        bool ok = sleep_shift_profile_minutes(delta);
+        r->send(ok ? 200 : 409, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Profile shift unavailable\"}");
+    });
+    jsonPost("/api/warm", [](AsyncWebServerRequest* r, JsonVariantConst doc) {
+        int steps = doc["steps"] | 0;
+        if (doc["steps"].isNull() && doc["enabled"].is<bool>()) steps = doc["enabled"] ? 1 : 0;
+        else if (!doc["steps"].is<int>() || steps < -20 || steps > 20) {
+            r->send(400, "application/json", "{\"error\":\"Invalid temperature steps\"}");
+            return;
+        }
+        if (!sleep_adjust_warm(steps)) {
+            r->send(409, "application/json", "{\"error\":\"Temporary adjustment unavailable\"}");
+            return;
+        }
+        JsonDocument result;
+        result["success"] = true;
+        result["warmOffset"] = sleep_warm_offset();
+        result["warmSeconds"] = sleep_warm_seconds();
+        String response;
+        serializeJson(result, response);
+        r->send(200, "application/json", response);
+    });
 
     server.on("/api/profile", HTTP_GET, handleGetProfile);
 
     // API: Set custom profile
-    server.on("/api/profile", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetProfile);
+    jsonPost("/api/profile", handleSetProfile);
 
     // API: Get all profiles
     server.on("/api/profiles", HTTP_GET, handleGetProfiles);
 
     // API: Set active profile
-    server.on("/api/profiles/active", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, handleSetActiveProfile);
+    jsonPost("/api/profiles/active", handleSetActiveProfile);
 
     // API: FF curve scan
     server.on("/api/ffscan", HTTP_GET, [](AsyncWebServerRequest* request) {
         FFScanStatus st;
-        ff_scan_get_status(&st);
+        FFScanPoint pts[FF_SCAN_MAX_POINTS];
+        uint8_t count = ff_scan_snapshot(&st, pts, FF_SCAN_MAX_POINTS);
 
         String response;
         response.reserve(512);
@@ -2567,8 +2868,6 @@ static void setupRoutes(void) {
         response += st.phaseRemainingSec;
         response += ",\"results\":[";
 
-        FFScanPoint pts[FF_SCAN_MAX_POINTS];
-        uint8_t count = ff_scan_get_results(pts, FF_SCAN_MAX_POINTS);
         for (uint8_t i = 0; i < count; i++) {
             if (i > 0) response += ',';
             response += "{\"target\":";
@@ -2589,14 +2888,7 @@ static void setupRoutes(void) {
         request->send(200, "application/json", response);
     });
 
-    server.on("/api/ffscan", HTTP_POST, [](AsyncWebServerRequest* request) {},
-        NULL, [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-        (void)index; (void)total;
-        JsonDocument doc;
-        if (deserializeJson(doc, data, len)) {
-            request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-            return;
-        }
+    jsonPost("/api/ffscan", [](AsyncWebServerRequest* request, JsonVariantConst doc) {
         const char* action = doc["action"];
         if (!action) {
             request->send(400, "application/json", "{\"error\":\"Missing action\"}");
@@ -2608,6 +2900,14 @@ static void setupRoutes(void) {
             return;
         }
         if (strcmp(action, "start") == 0) {
+            for (const char* key : {"from", "to", "step", "settle", "measure"}) {
+                bool duration = strcmp(key, "settle") == 0 || strcmp(key, "measure") == 0;
+                if (doc.as<JsonObjectConst>()[key].isUnbound()) continue;
+                if (duration ? !doc[key].is<uint32_t>() : !doc[key].is<float>()) {
+                    request->send(400);
+                    return;
+                }
+            }
             float from = doc["from"] | 18.0f;
             float to = doc["to"] | 30.0f;
             float step = doc["step"] | 1.0f;
@@ -2623,28 +2923,35 @@ static void setupRoutes(void) {
         request->send(400, "application/json", "{\"error\":\"Unknown action\"}");
     });
 
-    // API: Get system logs
-    server.on("/api/logs", HTTP_GET, [](AsyncWebServerRequest* request) {
-        uint32_t afterIndex = 0;
-        if (request->hasParam("after")) {
-            afterIndex = request->getParam("after")->value().toInt();
+    // This router also matches child paths. Register both specific routes first.
+    server.on("/api/logs/report", HTTP_GET, [](AsyncWebServerRequest* request) {
+        JsonDocument doc;
+        crash_log_report(doc);
+        const char* error = sys_log_get_persistent(doc["events"].to<JsonArray>(), true);
+        if (error) doc["eventStorageError"] = error;
+        sendLogJson(request, doc);
+    });
+
+    server.on("/api/logs/persistent", HTTP_GET, [](AsyncWebServerRequest* request) {
+        JsonDocument doc;
+        const char* error = sys_log_get_persistent(doc.to<JsonArray>());
+        if (error && doc.size() == 0) {
+            request->send(503, "application/json", "{\"error\":\"Event storage unavailable\"}");
+            return;
         }
+        sendLogJson(request, doc);
+    });
+
+    server.on("/api/logs/persistent", HTTP_DELETE, [](AsyncWebServerRequest* request) {
+        bool ok = sys_log_clear_persistent();
+        request->send(ok ? 200 : 503, "application/json", ok ? "{\"success\":true}" : "{\"success\":false}");
+    });
+
+    server.on("/api/logs", HTTP_GET, [](AsyncWebServerRequest* request) {
+        uint32_t afterIndex = request->hasParam("after") ? request->getParam("after")->value().toInt() : 0;
         String json;
         sys_log_get_json(afterIndex, json);
         request->send(200, "application/json", json);
-    });
-
-    // API: Get persistent logs (WARN/ERROR across reboots)
-    server.on("/api/logs/persistent", HTTP_GET, [](AsyncWebServerRequest* request) {
-        String json;
-        sys_log_get_persistent_json(json);
-        request->send(200, "application/json", json);
-    });
-
-    // API: Clear persistent logs
-    server.on("/api/logs/persistent", HTTP_DELETE, [](AsyncWebServerRequest* request) {
-        sys_log_clear_persistent();
-        request->send(200, "application/json", "{\"success\":true}");
     });
 
     // OTA firmware update page
@@ -2670,7 +2977,7 @@ static void setupRoutes(void) {
             "<a class='back' href='/'>&#8592; Back</a>"
             "<h2>Firmware Update</h2><p>Upload a .bin firmware file to update the device.</p>"
             "<form id='f' method='POST' action='/update' enctype='multipart/form-data'>"
-            "<label class='file-label' id='fl'>Choose firmware file (.bin)"
+            "<label class='file-label' id='fl'><span id='fn'>Choose firmware file (.bin)</span>"
             "<input type='file' name='update' id='fi' accept='.bin'>"
             "</label>"
             "<button type='submit' id='btn' disabled>Upload &amp; Install</button>"
@@ -2678,7 +2985,7 @@ static void setupRoutes(void) {
             "<div class='progress' id='prog'><div class='bar-bg'><div class='bar' id='bar'></div></div><div class='status' id='st'>Uploading...</div></div>"
             "<script>"
             "var fi=document.getElementById('fi'),fl=document.getElementById('fl'),btn=document.getElementById('btn'),prog=document.getElementById('prog'),bar=document.getElementById('bar'),st=document.getElementById('st');"
-            "fi.onchange=function(){var n=this.files[0]?this.files[0].name:'';fl.textContent=n||'Choose firmware file (.bin)';fl.classList.toggle('has-file',!!n);btn.disabled=!n;};"
+            "fi.onchange=function(){var n=this.files[0]?this.files[0].name:'';document.getElementById('fn').textContent=n||'Choose firmware file (.bin)';fl.classList.toggle('has-file',!!n);btn.disabled=!n;};"
             "document.getElementById('f').onsubmit=function(e){e.preventDefault();var f=fi.files[0];if(!f)return;"
             "var fd=new FormData();fd.append('update',f);"
             "var x=new XMLHttpRequest();"
@@ -2691,34 +2998,50 @@ static void setupRoutes(void) {
         );
     });
 
+    static AsyncWebServerRequest* uploadOwner = nullptr;
+    static bool uploadComplete = false;
     // OTA firmware upload handler
     server.on("/update", HTTP_POST,
         // Response handler (called after upload completes)
         [](AsyncWebServerRequest* request) {
-            bool success = !Update.hasError();
+            bool success = uploadOwner == request && uploadComplete && Update.isFinished() && !Update.hasError();
+            if (uploadOwner == request) {
+                if (!success && Update.isRunning()) Update.abort();
+                uploadOwner = nullptr;
+            }
             request->send(success ? 200 : 500, "text/plain",
                 success ? "Update successful! Restarting..." : "Update failed!");
             if (success) {
-                sys_log(LOG_INFO, "OTA update successful, restarting...");
-                delay(1000);
-                ESP.restart();
+                sys_log_event("Firmware update committed; restarting");
+                scheduleRestart();
             }
         },
         // Upload handler (called for each chunk)
         [](AsyncWebServerRequest* request, const String& filename, size_t index, uint8_t* data, size_t len, bool final) {
             if (index == 0) {
                 sys_log(LOG_INFO, "OTA update starting: %s", filename.c_str());
+                if (uploadOwner) return;
+                uploadOwner = request;
+                uploadComplete = false;
+                request->onDisconnect([request]() {
+                    if (uploadOwner == request) {
+                        if (Update.isRunning()) Update.abort();
+                        uploadOwner = nullptr;
+                    }
+                });
                 if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
                     sys_log(LOG_ERROR, "OTA begin failed: %s", Update.errorString());
                 }
             }
+            if (uploadOwner != request) return;
             if (Update.isRunning()) {
                 if (Update.write(data, len) != len) {
                     sys_log(LOG_ERROR, "OTA write failed: %s", Update.errorString());
                 }
             }
             if (final) {
-                if (Update.end(true)) {
+                if (Update.isRunning() && Update.end(true)) {
+                    uploadComplete = true;
                     sys_log(LOG_INFO, "OTA update complete: %u bytes", index + len);
                 } else {
                     sys_log(LOG_ERROR, "OTA end failed: %s", Update.errorString());
@@ -2761,10 +3084,25 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     float ambTemp = temperature_get_ambient();
     if (!isnan(ambTemp)) {
         doc["ambientTemp"] = ambTemp;
-        doc["ambientEma"] = pid_get_ambient_ema();
+        doc["ambientSensor"] = true;
+    } else {
+        // No ambient sensor — show the manual value from PID settings
+        doc["ambientTemp"] = pid_get_ambient();
+        doc["ambientSensor"] = false;
     }
+    doc["ambientEma"] = pid_get_ambient_ema();
     doc["target"] = pid_get_setpoint();
+    OperatingMode currentMode = sleep_mode();
+    unsigned long autoShutoffMs = sleep_auto_off_ms();
+    unsigned long lastActivityTime = sleep_last_activity_ms();
     doc["mode"] = (int)currentMode;
+    doc["waitingForClock"] = sleep_waiting_for_clock();
+    doc["warmOffset"] = sleep_warm_offset();
+    doc["warmSeconds"] = sleep_warm_seconds();
+    doc["recordingRevision"] = recording_revision();
+    doc["storageMountFailed"] = temp_history_mount_failed();
+    if (const char* error = temp_history_mount_error()) doc["recordingError"] = error;
+    else if (const char* error = recording_error()) doc["recordingError"] = error;
 
     ActuatorState state = actuators_get_state();
     doc["peltier"]["mode"] = (int)state.peltierMode;
@@ -2779,6 +3117,7 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     doc["fan"] = state.fanOn;
     doc["pump"] = state.pumpOn;
     doc["pumpRpm"] = state.pumpRpm;
+    doc["safetyTripped"] = temperature_safety_tripped();
     doc["pumpFailed"] = state.pumpFailed;
     doc["enabled"] = state.enabled;
 
@@ -2805,6 +3144,8 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     doc["alarm"]["hour"] = alarm.hour;
     doc["alarm"]["minute"] = alarm.minute;
     doc["alarm"]["target"] = alarm.targetTemp;
+    doc["alarm"]["preMinutes"] = alarm.rampMinutes;
+    doc["alarm"]["shutoffMinutes"] = alarm.shutoffMinutes;
     doc["alarm"]["active"] = thermal_alarm_is_active();
 
     // Current time
@@ -2823,12 +3164,25 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     CustomProfile profile;
     custom_profile_get(&profile, activeIdx);
     doc["profile"]["active"] = custom_profile_is_active();
+    doc["profile"]["elapsedMinutes"] = custom_profile_get_elapsed_minutes();
+    auto options = doc["profile"]["options"].to<JsonArray>();
+    if (currentMode == MODE_ON) {
+        for (uint8_t i = 0; i < MAX_PROFILES; ++i) {
+            CustomProfile slot;
+            custom_profile_get(&slot, i);
+            if (!slot.pointCount) continue;
+            auto option = options.add<JsonObject>();
+            option["index"] = i;
+            option["name"] = String(slot.name);
+        }
+    }
     doc["profile"]["preWarming"] = custom_profile_is_prewarming();
     doc["profile"]["index"] = activeIdx;
     doc["profile"]["name"] = profile.name;
     doc["profile"]["mode"] = (int)profile.mode;
-    doc["profile"]["wakeHour"] = profile.wakeHour;
-    doc["profile"]["wakeMinute"] = profile.wakeMinute;
+    auto tonight = sleep_defaults();
+    doc["profile"]["wakeHour"] = tonight.wakeHour;
+    doc["profile"]["wakeMinute"] = tonight.wakeMinute;
     doc["profile"]["progress"] = custom_profile_get_progress();
 
     doc["occupied"] = pid_get_occupied();
@@ -2838,21 +3192,13 @@ static void handleGetStatus(AsyncWebServerRequest* request) {
     request->send(200, "application/json", response);
 }
 
-static void handleSetTarget(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;  // Unused
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
+static void handleSetTarget(AsyncWebServerRequest* request, JsonVariantConst doc) {
 
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-        return;
-    }
-
-    if (doc["target"].is<float>()) {
+    if (doc["target"].is<float>() && isfinite(doc["target"].as<float>())) {
         float target = doc["target"];
         pid_set_setpoint(target);
-        storage_set_target_temp(target);
-        lastActivityTime = millis();  // Ping: reset auto-shutoff timer
+        storage_set_target_temp(pid_get_base_setpoint());
+        sleep_note_activity(pid_get_base_setpoint());
         sys_log(LOG_INFO, "Target changed - activity ping");
         request->send(200, "application/json", "{\"success\":true}");
     } else {
@@ -2860,53 +3206,47 @@ static void handleSetTarget(AsyncWebServerRequest* request, uint8_t* data, size_
     }
 }
 
-static void handleSetMode(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;  // Unused
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
-
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+static void handleSetMode(AsyncWebServerRequest* request, JsonVariantConst doc) {
+    if (!doc["mode"].is<uint8_t>() || doc["mode"].as<int>() > 1) {
+        request->send(400, "application/json", "{\"error\":\"Invalid mode\"}");
         return;
     }
-
-    if (doc["mode"].is<int>()) {
-        OperatingMode newMode = (OperatingMode)(int)doc["mode"];
-
-        // Track session for auto-shutoff
-        if (newMode == MODE_ON && currentMode == MODE_OFF) {
-            lastActivityTime = millis();  // Ping: starting session counts as activity
-            bool preWarm = doc["preWarm"] | false;
-            bool inBed = doc["inBed"] | false;
-            custom_profile_start_session(preWarm);
-            pid_set_occupied(inBed);
-            session_mark_start();
-            sys_log(LOG_INFO, "Session started - 12h auto-shutoff active");
-        } else if (newMode == MODE_OFF) {
-            // Save session before stopping
-            session_save();
-            // Stopping session = IMMEDIATE shutoff (no lingering heat)
-            lastActivityTime = 0;  // Clear activity to prevent restart
-            actuators_enable(false);
-            pid_enable(false);
-            pid_set_occupied(false);
-            sys_log(LOG_INFO, "Session stopped - heating disabled");
-        }
-
-        currentMode = newMode;
-        storage_set_mode((uint8_t)currentMode);
-
-        // For MODE_OFF, disable immediately for safety
-        // For MODE_ON, pidTask enables actuators on next cycle
-        if (currentMode == MODE_OFF) {
-            actuators_enable(false);
-            pid_enable(false);
-        }
-
-        request->send(200, "application/json", "{\"success\":true}");
-    } else {
-        request->send(400, "application/json", "{\"error\":\"Missing mode\"}");
+    if (doc["mode"].as<int>() == 0) {
+        bool saved = sleep_stop();
+        request->send(saved ? 200 : 503, "application/json", saved ? "{\"success\":true}" :
+                      "{\"error\":\"Heating stopped. Session could not be saved.\"}");
+        return;
     }
+    if (sleep_mode() == MODE_ON) {
+        request->send(doc["setup"].isNull() ? 200 : 409, "application/json",
+                      doc["setup"].isNull() ? "{\"success\":true}" : "{\"error\":\"A session is already running\"}");
+        return;
+    }
+    auto s = sleep_legacy_settings();
+    bool inBed = doc["inBed"] | false;
+    s.preWarm = doc["preWarm"] | false;
+    if (!doc["setup"].isNull()) {
+        auto n = doc["setup"];
+        float lo, hi;
+        pid_get_temp_limits(&lo, &hi);
+        if (!n["custom"].is<bool>() || !n["preWarm"].is<bool>() || !n["alarmEnabled"].is<bool>() ||
+            !n["profileIndex"].is<uint8_t>() || n["profileIndex"].as<int>() >= MAX_PROFILES ||
+            !n["wakeHour"].is<uint8_t>() || n["wakeHour"].as<int>() > 23 ||
+            !n["wakeMinute"].is<uint8_t>() || n["wakeMinute"].as<int>() > 59 ||
+            !n["preMinutes"].is<uint32_t>() || n["preMinutes"].as<uint32_t>() > ALARM_MAX_MINUTES ||
+            !isfinite(n["target"].as<float>()) || !isfinite(n["alarmTarget"].as<float>()) || !n["target"].is<float>() || !n["alarmTarget"].is<float>() ||
+            n["target"].as<float>() < lo || n["target"].as<float>() > hi ||
+            n["alarmTarget"].as<float>() < lo || n["alarmTarget"].as<float>() > hi) {
+            request->send(400, "application/json", "{\"error\":\"Check tonight's temperatures and wake time\"}");
+            return;
+        }
+        s = {n["target"], n["alarmTarget"], n["preMinutes"], n["profileIndex"], n["wakeHour"],
+             n["wakeMinute"], n["custom"], n["preWarm"], n["alarmEnabled"]};
+        inBed = s.custom && !s.preWarm;
+    }
+    bool ok = sleep_start(s, inBed);
+    request->send(ok ? 200 : 409, "application/json", ok ? "{\"success\":true}" :
+                  "{\"error\":\"Could not start the selected setup or save it to the controller\"}");
 }
 
 static void handleGetSchedule(AsyncWebServerRequest* request) {
@@ -2933,20 +3273,23 @@ static void handleGetSchedule(AsyncWebServerRequest* request) {
     request->send(200, "application/json", response);
 }
 
-static void handleSetSchedule(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;  // Unused
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
+static void handleSetSchedule(AsyncWebServerRequest* request, JsonVariantConst doc) {
 
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-        return;
+    JsonArrayConst arr = doc.as<JsonArrayConst>();
+    if (arr.isNull() || arr.size() > MAX_SCHEDULE_SLOTS) { request->send(400); return; }
+    for (JsonVariantConst obj : arr) {
+        if ((!obj["days"].isUnbound() && (!obj["days"].is<uint8_t>() || obj["days"].as<int>() > 127)) ||
+            (!obj["transition"].isUnbound() && (!obj["transition"].is<uint8_t>() || obj["transition"].as<int>() > 1)) ||
+            (!obj["ramp"].isUnbound() && !obj["ramp"].is<uint8_t>()) ||
+            !obj["hour"].is<uint8_t>() || obj["hour"].as<int>() > 23 ||
+            !obj["minute"].is<uint8_t>() || obj["minute"].as<int>() > 59 ||
+            !obj["target"].is<float>() || !isfinite(obj["target"].as<float>())) {
+            request->send(400); return;
+        }
     }
-
-    scheduler_clear_all();
-
-    JsonArray arr = doc.as<JsonArray>();
-    for (JsonObject obj : arr) {
+    ScheduleEntry replacement[MAX_SCHEDULE_SLOTS];
+    size_t count = 0;
+    for (JsonObjectConst obj : arr) {
         ScheduleEntry entry;
         entry.enabled = obj["enabled"] | false;
         entry.dayMask = obj["days"] | 0;
@@ -2955,7 +3298,11 @@ static void handleSetSchedule(AsyncWebServerRequest* request, uint8_t* data, siz
         entry.targetTemp = obj["target"] | TEMP_DEFAULT_TARGET;
         entry.transition = (TransitionMode)(obj["transition"] | 0);
         entry.rampMinutes = obj["ramp"] | 0;
-        scheduler_add_entry(&entry);
+        replacement[count++] = entry;
+    }
+    if (!scheduler_replace_all(replacement, count)) {
+        request->send(503);
+        return;
     }
 
     request->send(200, "application/json", "{\"success\":true}");
@@ -2974,6 +3321,11 @@ static void handleGetSettings(AsyncWebServerRequest* request) {
     pid_get_temp_limits(&tMin, &tMax);
     doc["tempLimits"]["min"] = tMin;
     doc["tempLimits"]["max"] = tMax;
+
+    float safetyMin, safetyMax;
+    temp_safety_get_limits(&safetyMin, &safetyMax);
+    doc["safetyTempLimits"]["min"] = safetyMin;
+    doc["safetyTempLimits"]["max"] = safetyMax;
 
     // Timezone
     char tz[64];
@@ -2997,10 +3349,9 @@ static void handleGetSettings(AsyncWebServerRequest* request) {
     storage_get_alarm_pin(&pinEn, &pinDur);
     doc["alarm"]["pinEnabled"] = pinEn;
     doc["alarm"]["pinDuration"] = pinDur;
-    doc["alarm"]["pinSnooze"] = 5;  // Fixed snooze value (snooze just dismisses alarm)
 
     // Session auto-shutoff
-    doc["session"]["autoShutoffHours"] = (uint8_t)(autoShutoffMs / 3600000UL);
+    doc["session"]["autoShutoffHours"] = (uint8_t)(sleep_auto_off_ms() / 3600000UL);
 
     // Pump runoff
     doc["pump"]["runoffSeconds"] = actuators_get_runoff_ms() / 1000;
@@ -3020,148 +3371,165 @@ static void handleGetSettings(AsyncWebServerRequest* request) {
     request->send(200, "application/json", response);
 }
 
-static void handleSetSettings(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;  // Unused
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
+static bool number_in(JsonVariantConst obj, const char* key, float lo, float hi) {
+    auto v = obj[key];
+    return v.isUnbound() || (v.is<float>() && v.as<float>() >= lo && v.as<float>() <= hi);
+}
 
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+static bool minutes_valid(JsonVariantConst obj, const char* key) {
+    auto v = obj[key];
+    return v.isUnbound() || (v.is<uint32_t>() && v.as<uint32_t>() <= ALARM_MAX_MINUTES);
+}
+
+static void handleSetSettings(AsyncWebServerRequest* request, JsonVariantConst doc) {
+    auto pid = doc["pid"], ctrl = doc["control"], alarm = doc["alarm"];
+    float kp, ki, kd, lo, hi, safeLo, safeHi;
+    pid_get_gains(&kp, &ki, &kd);
+    pid_get_temp_limits(&lo, &hi);
+    temp_safety_get_limits(&safeLo, &safeHi);
+    auto limits = doc["tempLimits"], safety = doc["safetyTempLimits"];
+    for (auto v : {limits, safety}) {
+        if (!number_in(v, "min", 0, 55) || !number_in(v, "max", 0, 55)) { request->send(400); return; }
+    }
+    safeLo = safety["min"] | safeLo;
+    safeHi = safety["max"] | safeHi;
+    lo = limits["min"] | std::max(lo, safeLo);
+    hi = limits["max"] | std::min(hi, safeHi);
+    if (!temp_safety_limits_valid(safeLo, safeHi) || !temp_safety_limits_valid(lo, hi) ||
+        lo < safeLo || hi > safeHi || !number_in(pid, "kp", 0, 10000) || !number_in(pid, "ki", 0, 10000) ||
+        !number_in(pid, "kd", 0, 10000) || !minutes_valid(alarm, "preMinutes") ||
+        !minutes_valid(alarm, "shutoffMinutes") ||
+        !number_in(ctrl, "switchover", 0.5f, 10) || !number_in(ctrl, "bodyHeat", 0, 30) ||
+        !number_in(ctrl, "ffHeat", 0, 100) || !number_in(ctrl, "ffCool", 0, 100) ||
+        !number_in(ctrl, "integralClamp", 0.05f, 1) ||
+        (!ctrl["ambient"].isUnbound() && (!ctrl["ambient"].is<float>() || !isfinite(ctrl["ambient"].as<float>()))) ||
+        (!alarm["pinDuration"].isUnbound() && !alarm["pinDuration"].is<uint16_t>())) {
+        request->send(400, "application/json", "{\"error\":\"Check temperature, control and alarm limits\"}");
         return;
     }
-
-    if (doc["pid"].is<JsonObject>()) {
-        float kp = doc["pid"]["kp"] | PID_KP;
-        float ki = doc["pid"]["ki"] | PID_KI;
-        float kd = doc["pid"]["kd"] | PID_KD;
-        pid_set_gains(kp, ki, kd);
-        storage_set_pid_gains(kp, ki, kd);
+    bool ok = true;
+    if (!pid.isUnbound()) {
+        kp = pid["kp"] | kp;
+        ki = pid["ki"] | ki;
+        kd = pid["kd"] | kd;
+        if (storage_set_pid_gains(kp, ki, kd)) pid_set_gains(kp, ki, kd);
+        else ok = false;
     }
-
-    if (doc["timezone"].is<const char*>()) {
-        scheduler_set_timezone(doc["timezone"]);
+    if (doc["timezone"].is<const char*>()) ok &= scheduler_set_timezone(doc["timezone"]);
+    if (!safety.isUnbound()) {
+        if (storage_set_safety_temp_limits(safeLo, safeHi)) temp_safety_set_limits(safeLo, safeHi);
+        else ok = false;
     }
-
-    if (doc["tempLimits"].is<JsonObject>()) {
-        float tMin = doc["tempLimits"]["min"] | TEMP_MIN;
-        float tMax = doc["tempLimits"]["max"] | TEMP_MAX;
-        // Sanity: min must be below max and within hardware safety bounds
-        if (tMin >= TEMP_SAFE_MIN && tMax <= TEMP_SAFE_MAX && tMin < tMax) {
-            pid_set_temp_limits(tMin, tMax);
-            storage_set_temp_limits(tMin, tMax);
-        }
+    if (!limits.isUnbound() || !safety.isUnbound()) {
+        if (storage_set_temp_limits(lo, hi)) pid_set_temp_limits(lo, hi);
+        else ok = false;
     }
-
     if (doc["pumpSafetyBypassed"].is<bool>()) {
         bool bypass = doc["pumpSafetyBypassed"];
-        pump_safety_set_bypass(bypass);
-        storage_set_pump_safety_bypass(bypass);
+        if (storage_set_pump_safety_bypass(bypass)) pump_safety_set_bypass(bypass);
+        else ok = false;
     }
-
     if (doc["peltierSwapped"].is<bool>()) {
-        bool swapped = doc["peltierSwapped"];
-        peltier_set_swapped(swapped);
-        storage_set_peltier_swapped(swapped);
+        bool swap = doc["peltierSwapped"];
+        if (storage_set_peltier_swapped(swap)) peltier_set_swapped(swap);
+        else ok = false;
     }
-
-    if (doc["alarm"].is<JsonObject>()) {
-        JsonObject alarm = doc["alarm"];
-        if (alarm["preMinutes"].is<int>() || alarm["shutoffMinutes"].is<int>()) {
-            uint8_t rampMin = alarm["preMinutes"] | THERMAL_ALARM_RAMP_MINUTES;
-            uint8_t shutoffMin = alarm["shutoffMinutes"] | THERMAL_ALARM_SHUTOFF_MINUTES;
-            thermal_alarm_set_timings(rampMin, shutoffMin);
-        }
-        if (alarm["pinEnabled"].is<bool>() || alarm["pinDuration"].is<int>()) {
-            bool pinEn = alarm["pinEnabled"] | false;
-            uint16_t pinDur = alarm["pinDuration"] | (uint16_t)60;
-            thermal_alarm_set_pin_config(pinEn, pinDur, 5);
-        }
+    if (!alarm["preMinutes"].isUnbound() || !alarm["shutoffMinutes"].isUnbound()) {
+        ThermalAlarmConfig cfg;
+        thermal_alarm_get(&cfg);
+        cfg.rampMinutes = alarm["preMinutes"] | cfg.rampMinutes;
+        cfg.shutoffMinutes = alarm["shutoffMinutes"] | cfg.shutoffMinutes;
+        ok &= sleep_set_alarm(cfg);
     }
-
-    if (doc["session"].is<JsonObject>()) {
-        uint8_t hours = doc["session"]["autoShutoffHours"] | (uint8_t)12;
-        if (hours < 1) hours = 1;
-        if (hours > 24) hours = 24;
-        autoShutoffMs = (unsigned long)hours * 3600000UL;
-        storage_set_auto_shutoff_hours(hours);
+    if (alarm["pinEnabled"].is<bool>() || alarm["pinDuration"].is<uint16_t>()) {
+        bool enabled;
+        uint16_t duration;
+        storage_get_alarm_pin(&enabled, &duration);
+        ok &= thermal_alarm_set_pin_config(alarm["pinEnabled"] | enabled, alarm["pinDuration"] | duration, 0);
     }
-
-    if (doc["pump"].is<JsonObject>()) {
-        uint32_t runoffSec = doc["pump"]["runoffSeconds"] | (uint32_t)30;
-        if (runoffSec < 5) runoffSec = 5;
-        if (runoffSec > 300) runoffSec = 300;
-        actuators_set_runoff_ms(runoffSec * 1000UL);
-        storage_set_pump_runoff_ms(runoffSec * 1000UL);
+    if (doc["session"]["autoShutoffHours"].is<uint8_t>()) {
+        uint8_t hours = constrain(doc["session"]["autoShutoffHours"].as<int>(), 1, 24);
+        if (storage_set_auto_shutoff_hours(hours)) sleep_set_auto_off_ms(hours * 3600000UL);
+        else ok = false;
     }
-
-    if (doc["control"].is<JsonObject>()) {
-        JsonObject ctrl = doc["control"];
-        if (ctrl["switchover"].is<float>() || ctrl["switchover"].is<int>()) {
-            float sw = ctrl["switchover"] | 2.5f;
-            pid_set_switchover(sw);
-            storage_set_switchover(sw);
-        }
-        if (ctrl["ffHeat"].is<float>() || ctrl["ffHeat"].is<int>() ||
-            ctrl["ffCool"].is<float>() || ctrl["ffCool"].is<int>()) {
-            float ffHeatPct = ctrl["ffHeat"] | 0.0f;
-            float ffCoolPct = ctrl["ffCool"] | 0.0f;
-            float ffHeatGain = ffHeatPct * 2.55f;
-            float ffCoolGain = ffCoolPct * 2.55f;
-            pid_set_feedforward(ffHeatGain, ffCoolGain);
-            storage_set_feedforward(ffHeatGain, ffCoolGain);
-        }
-        if (ctrl["ambient"].is<float>() || ctrl["ambient"].is<int>()) {
-            float amb = ctrl["ambient"] | 20.0f;
-            pid_set_ambient(amb);
-            storage_set_ambient(amb);
-        }
-        if (ctrl["bodyHeat"].is<float>() || ctrl["bodyHeat"].is<int>()) {
-            float bh = ctrl["bodyHeat"] | 14.0f;
-            pid_set_body_heat(bh);
-            storage_set_body_heat(bh);
-        }
-        if (ctrl["integralClamp"].is<float>() || ctrl["integralClamp"].is<int>()) {
-            float clamp = ctrl["integralClamp"] | 0.3f;
-            pid_set_integral_clamp(clamp);
-            storage_set_integral_clamp(clamp);
-        }
+    if (doc["pump"]["runoffSeconds"].is<uint32_t>()) {
+        uint32_t runoff = constrain(doc["pump"]["runoffSeconds"].as<uint32_t>(), 5U, 300U) * 1000;
+        if (storage_set_pump_runoff_ms(runoff)) actuators_set_runoff_ms(runoff);
+        else ok = false;
     }
-
-    request->send(200, "application/json", "{\"success\":true}");
+    if (!ctrl["ffHeat"].isUnbound() || !ctrl["ffCool"].isUnbound()) {
+        float heat, cool;
+        pid_get_feedforward(&heat, &cool);
+        if (!ctrl["ffHeat"].isUnbound()) heat = ctrl["ffHeat"].as<float>() * 2.55f;
+        if (!ctrl["ffCool"].isUnbound()) cool = ctrl["ffCool"].as<float>() * 2.55f;
+        if (storage_set_feedforward(heat, cool)) pid_set_feedforward(heat, cool);
+        else ok = false;
+    }
+    if (!ctrl["ambient"].isUnbound()) {
+        float value = ctrl["ambient"];
+        if (storage_set_ambient(value)) pid_set_ambient(value, true);
+        else ok = false;
+    }
+    if (!ctrl["bodyHeat"].isUnbound()) {
+        float value = ctrl["bodyHeat"];
+        if (storage_set_body_heat(value)) pid_set_body_heat(value);
+        else ok = false;
+    }
+    if (!ctrl["integralClamp"].isUnbound()) {
+        float value = ctrl["integralClamp"];
+        if (storage_set_integral_clamp(value)) pid_set_integral_clamp(value);
+        else ok = false;
+    }
+    if (!ctrl["switchover"].isUnbound()) {
+        float value = ctrl["switchover"];
+        if (storage_set_switchover(value)) pid_set_switchover(value);
+        else ok = false;
+    }
+    request->send(ok ? 200 : 503, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Settings write failed\"}");
 }
 
-static void handleSetAlarm(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;  // Unused
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
-
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-        return;
-    }
-
-    ThermalAlarmConfig config;
-    thermal_alarm_get(&config);
-
-    if (doc["enabled"].is<bool>()) config.enabled = doc["enabled"];
-    if (doc["hour"].is<int>()) config.hour = doc["hour"];
-    if (doc["minute"].is<int>()) config.minute = doc["minute"];
-    if (doc["target"].is<float>()) config.targetTemp = doc["target"];
-
-    thermal_alarm_set(&config);
-
-    request->send(200, "application/json", "{\"success\":true}");
+static void handleSetAlarm(AsyncWebServerRequest* request, JsonVariantConst doc) {
+    float lo, hi;
+    pid_get_temp_limits(&lo, &hi);
+    if ((!doc["hour"].isUnbound() && (!doc["hour"].is<uint8_t>() || doc["hour"].as<int>() > 23)) ||
+        (!doc["minute"].isUnbound() && (!doc["minute"].is<uint8_t>() || doc["minute"].as<int>() > 59)) ||
+        !minutes_valid(doc, "preMinutes") || !minutes_valid(doc, "shutoffMinutes") ||
+        !number_in(doc, "target", lo, hi)) { request->send(400); return; }
+    ThermalAlarmConfig cfg;
+    thermal_alarm_get(&cfg);
+    cfg.enabled = doc["enabled"] | cfg.enabled;
+    cfg.hour = doc["hour"] | cfg.hour;
+    cfg.minute = doc["minute"] | cfg.minute;
+    cfg.targetTemp = doc["target"] | cfg.targetTemp;
+    cfg.rampMinutes = doc["preMinutes"] | cfg.rampMinutes;
+    cfg.shutoffMinutes = doc["shutoffMinutes"] | cfg.shutoffMinutes;
+    bool ok = sleep_set_alarm(cfg);
+    request->send(ok ? 200 : 503, "application/json", ok ? "{\"success\":true}" : "{\"error\":\"Alarm write failed\"}");
 }
 
-static void handleSetWifi(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;  // Unused
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
-
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+static void handleShiftAlarm(AsyncWebServerRequest* request, JsonVariantConst doc) {
+    const int delta = doc["deltaMinutes"] | 0;
+    if (!doc["deltaMinutes"].is<int>() || (delta != -15 && delta != 15)) {
+        request->send(400, "application/json", "{\"error\":\"Choose a 15-minute alarm shift\"}");
         return;
     }
+    switch (sleep_shift_alarm(delta > 0)) {
+        case AlarmShiftResult::Shifted:
+            request->send(200, "application/json", "{\"success\":true}");
+            break;
+        case AlarmShiftResult::Unavailable:
+            request->send(409, "application/json", "{\"error\":\"Alarm adjustment unavailable\"}");
+            break;
+        case AlarmShiftResult::Past:
+            request->send(409, "application/json", "{\"error\":\"The adjusted time has already passed\"}");
+            break;
+        case AlarmShiftResult::SaveFailed:
+            request->send(503, "application/json", "{\"error\":\"Could not save the adjusted alarm time\"}");
+            break;
+    }
+}
+
+static void handleSetWifi(AsyncWebServerRequest* request, JsonVariantConst doc) {
 
     const char* ssid = doc["ssid"];
     const char* password = doc["password"];
@@ -3171,140 +3539,22 @@ static void handleSetWifi(AsyncWebServerRequest* request, uint8_t* data, size_t 
         request->send(200, "application/json", "{\"success\":true}");
 
         // Restart to apply new credentials
-        delay(1000);
-        ESP.restart();
+        scheduleRestart();
     } else {
         request->send(400, "application/json", "{\"error\":\"Missing SSID\"}");
     }
 }
 
 static void handleFactoryReset(AsyncWebServerRequest* request) {
+    sleep_stop();
+    actuators_emergency_stop();
+    if (!storage_factory_reset()) { actuators_clear_temp_inhibit(); request->send(503); return; }
     request->send(200, "application/json", "{\"success\":true}");
-
-    storage_factory_reset();
-
-    delay(1000);
-    ESP.restart();
-}
-
-// Chunked history response state — avoids building a 150KB+ String on heap.
-// Instead, streams JSON in ~1KB chunks using the AsyncWebServer chunked API.
-struct HistoryChunkState {
-    size_t tempCount;
-    size_t tempIndex;
-    size_t ambientCount;
-    size_t ambientIndex;
-    uint8_t phase;  // 0=header, 1=temp entries, 2=ambient header, 3=ambient entries, 4=done
-};
-
-static size_t historyChunkCallback(uint8_t* buffer, size_t maxLen, size_t index) {
-    // The state is stored in a static — only one history request at a time
-    static HistoryChunkState st;
-    char* buf = (char*)buffer;
-    size_t written = 0;
-
-    if (index == 0) {
-        st.tempCount = temp_history_get_count();
-        st.tempIndex = 0;
-        st.ambientCount = ambient_history_get_count();
-        st.ambientIndex = 0;
-        st.phase = 0;
-    }
-
-    // Phase 0: JSON header
-    if (st.phase == 0) {
-        int n = snprintf(buf + written, maxLen - written,
-                         "{\"intervalMs\":%d,\"data\":[", TEMP_HISTORY_INTERVAL_MS);
-        written += n;
-        st.phase = 1;
-    }
-
-    // Phase 1: temperature entries
-    while (st.phase == 1 && st.tempIndex < st.tempCount && (maxLen - written) > 80) {
-        TempHistoryEntry entry;
-        if (!temp_history_get_entry(st.tempIndex, &entry)) {
-            st.tempIndex++;
-            continue;
-        }
-        int pct = (int)(entry.peltierDuty * 100.0f / 255.0f + 0.5f);
-        if (entry.peltierMode == 2) pct = -pct;
-        else if (entry.peltierMode == 0) pct = 0;
-
-        int n;
-        if (isnan(entry.temperature)) {
-            if (!isnan(entry.ambient)) {
-                n = snprintf(buf + written, maxLen - written,
-                    "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
-                    st.tempIndex > 0 ? "," : "", entry.target, pct, entry.occupied, entry.ambient);
-            } else {
-                n = snprintf(buf + written, maxLen - written,
-                    "%s{\"t\":null,\"g\":%.1f,\"p\":%d,\"o\":%d}",
-                    st.tempIndex > 0 ? "," : "", entry.target, pct, entry.occupied);
-            }
-        } else if (!isnan(entry.ambient)) {
-            n = snprintf(buf + written, maxLen - written,
-                "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d,\"a\":%.1f}",
-                st.tempIndex > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied, entry.ambient);
-        } else {
-            n = snprintf(buf + written, maxLen - written,
-                "%s{\"t\":%.1f,\"g\":%.1f,\"p\":%d,\"o\":%d}",
-                st.tempIndex > 0 ? "," : "", entry.temperature, entry.target, pct, entry.occupied);
-        }
-        written += n;
-        st.tempIndex++;
-    }
-    if (st.tempIndex >= st.tempCount && st.phase == 1) {
-        st.phase = 2;
-    }
-
-    // Phase 2: ambient header
-    if (st.phase == 2 && (maxLen - written) > 60) {
-        int n = snprintf(buf + written, maxLen - written,
-                         "],\"ambientIntervalMs\":%d,\"ambient\":[", AMBIENT_HISTORY_INTERVAL_MS);
-        written += n;
-        st.phase = 3;
-    }
-
-    // Phase 3: ambient entries
-    while (st.phase == 3 && st.ambientIndex < st.ambientCount && (maxLen - written) > 20) {
-        float ambTemp;
-        if (ambient_history_get_entry(st.ambientIndex, &ambTemp)) {
-            int n;
-            if (isnan(ambTemp)) {
-                n = snprintf(buf + written, maxLen - written,
-                    "%snull", st.ambientIndex > 0 ? "," : "");
-            } else {
-                n = snprintf(buf + written, maxLen - written,
-                    "%s%.1f", st.ambientIndex > 0 ? "," : "", ambTemp);
-            }
-            written += n;
-        }
-        st.ambientIndex++;
-    }
-    if (st.ambientIndex >= st.ambientCount && st.phase == 3) {
-        st.phase = 4;
-    }
-
-    // Phase 4: closing
-    if (st.phase == 4 && (maxLen - written) > 3) {
-        memcpy(buf + written, "]}", 2);
-        written += 2;
-        st.phase = 5;
-    }
-
-    // Phase 5: done
-    if (st.phase == 5) {
-        return written;  // final chunk
-    }
-
-    // Return 0 only when truly done (phase 5 with written=0)
-    return written;
+    scheduleRestart();
 }
 
 static void handleGetHistory(AsyncWebServerRequest* request) {
-    AsyncWebServerResponse* response = request->beginChunkedResponse(
-        "application/json", historyChunkCallback);
-    request->send(response);
+    sendStream(request, HistoryStream());
 }
 
 static void handleGetProfile(AsyncWebServerRequest* request) {
@@ -3313,8 +3563,12 @@ static void handleGetProfile(AsyncWebServerRequest* request) {
     // Check for index parameter
     uint8_t profileIndex = custom_profile_get_active();
     if (request->hasParam("index")) {
-        profileIndex = request->getParam("index")->value().toInt();
-        if (profileIndex >= MAX_PROFILES) profileIndex = 0;
+        String value = request->getParam("index")->value();
+        if (value.length() != 1 || value[0] < '0' || value[0] >= '0' + MAX_PROFILES) {
+            request->send(400, "application/json", "{\"error\":\"Invalid profile slot\"}");
+            return;
+        }
+        profileIndex = value[0] - '0';
     }
 
     CustomProfile profile;
@@ -3344,56 +3598,62 @@ static void handleGetProfile(AsyncWebServerRequest* request) {
     request->send(200, "application/json", response);
 }
 
-static void handleSetProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
+static void handleSetProfile(AsyncWebServerRequest* request, JsonVariantConst doc) {
+    uint8_t slot = custom_profile_get_active();
+    if (!doc["index"].isNull()) {
+        if (!doc["index"].is<uint8_t>() || doc["index"].as<int>() >= MAX_PROFILES) {
+            request->send(400, "application/json", "{\"error\":\"Invalid profile slot\"}");
+            return;
+        }
+        slot = doc["index"];
+    }
+    CustomProfile profile;
+    custom_profile_get(&profile, slot);
+    if (doc["name"].is<const char*>()) strlcpy(profile.name, doc["name"], sizeof(profile.name));
+    profile.enabled = doc["enabled"] | profile.enabled;
+    int mode = doc["mode"] | int(profile.mode);
+    if (mode < 0 || mode > 1) { request->send(400); return; }
+    profile.mode = ProfileMode(mode);
+    profile.bedtimeHour = doc["bedtimeHour"] | profile.bedtimeHour;
+    profile.bedtimeMinute = doc["bedtimeMinute"] | profile.bedtimeMinute;
+    profile.wakeHour = doc["wakeHour"] | profile.wakeHour;
+    profile.wakeMinute = doc["wakeMinute"] | profile.wakeMinute;
+    if (profile.bedtimeHour > 23 || profile.wakeHour > 23 ||
+        profile.bedtimeMinute > 59 || profile.wakeMinute > 59) { request->send(400); return; }
 
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    if (!doc["points"].isUnbound()) {
+        auto points = doc["points"].as<JsonArrayConst>();
+        if (points.isNull() || points.size() > MAX_PROFILE_POINTS ||
+            (profile.pointCount && !points.size() && !(doc["clearPoints"] | false))) {
+            request->send(400, "application/json", "{\"error\":\"Incomplete profile points\"}");
+            return;
+        }
+        profile.pointCount = 0;
+        for (auto p : points) {
+            if (!p["time"].is<uint16_t>() || !p["temp"].is<float>() ||
+                !isfinite(p["temp"].as<float>()) ||
+                (mode == PROFILE_MODE_PERCENT && p["time"].as<uint16_t>() > 100)) {
+                request->send(400, "application/json", "{\"error\":\"Invalid temperature point\"}");
+                return;
+            }
+            profile.points[profile.pointCount++] = {p["time"].as<uint16_t>(), p["temp"].as<float>()};
+        }
+        std::stable_sort(profile.points, profile.points + profile.pointCount,
+            [](const ProfilePoint& a, const ProfilePoint& b) { return a.timeValue < b.timeValue; });
+    }
+    if (!custom_profile_points_valid(profile)) { request->send(400); return; }
+    if (sleep_mode() == MODE_ON || sleep_waiting_for_clock()) {
+        if ((doc["setActive"] | false) || ((doc["clearPoints"] | false) &&
+            sleep_defaults().custom && sleep_defaults().profileIndex == slot)) {
+            request->send(409, "application/json", "{\"error\":\"Profile is in use by the session\"}");
+            return;
+        }
+    }
+    if (!custom_profile_set(&profile, slot)) {
+        request->send(503, "application/json", "{\"error\":\"Profile could not be saved to flash\"}");
         return;
     }
-
-    // Get profile index (default to active profile)
-    uint8_t profileIndex = doc["index"] | custom_profile_get_active();
-    if (profileIndex >= MAX_PROFILES) profileIndex = 0;
-
-    CustomProfile profile;
-
-    // If name is provided, copy it; otherwise use existing or default
-    if (doc["name"].is<const char*>()) {
-        strncpy(profile.name, doc["name"], PROFILE_NAME_LEN - 1);
-        profile.name[PROFILE_NAME_LEN - 1] = '\0';
-    } else {
-        // Get existing name
-        CustomProfile existing;
-        custom_profile_get(&existing, profileIndex);
-        strncpy(profile.name, existing.name, PROFILE_NAME_LEN);
-    }
-
-    profile.enabled = doc["enabled"] | false;
-    profile.mode = (ProfileMode)(doc["mode"] | 0);
-    profile.bedtimeHour = doc["bedtimeHour"] | 22;
-    profile.bedtimeMinute = doc["bedtimeMinute"] | 0;
-    profile.wakeHour = doc["wakeHour"] | 7;
-    profile.wakeMinute = doc["wakeMinute"] | 0;
-
-    JsonArray points = doc["points"].as<JsonArray>();
-    profile.pointCount = 0;
-    for (JsonObject pt : points) {
-        if (profile.pointCount >= MAX_PROFILE_POINTS) break;
-        profile.points[profile.pointCount].timeValue = pt["time"] | 0;
-        profile.points[profile.pointCount].targetTemp = pt["temp"] | TEMP_DEFAULT_TARGET;
-        profile.pointCount++;
-    }
-
-    custom_profile_set(&profile, profileIndex);
-
-    // If setActive is true, also make this the active profile
-    if (doc["setActive"] | false) {
-        custom_profile_set_active(profileIndex);
-    }
-
+    if (doc["setActive"] | false) custom_profile_set_active(slot);
     request->send(200, "application/json", "{\"success\":true}");
 }
 
@@ -3402,6 +3662,22 @@ static void handleGetProfiles(AsyncWebServerRequest* request) {
 
     uint8_t activeIdx = custom_profile_get_active();
     doc["activeIndex"] = activeIdx;
+
+    const auto settings = sleep_defaults();
+    auto last = doc["lastNight"].to<JsonObject>();
+    last["custom"] = settings.custom;
+    last["profileIndex"] = settings.profileIndex;
+    last["preWarm"] = settings.preWarm;
+    last["target"] = settings.target;
+    last["wakeHour"] = settings.wakeHour;
+    last["wakeMinute"] = settings.wakeMinute;
+    last["alarmEnabled"] = settings.alarmEnabled;
+    last["alarmTarget"] = settings.alarmTarget;
+    last["preMinutes"] = settings.preMinutes;
+    float lo, hi;
+    pid_get_temp_limits(&lo, &hi);
+    doc["minTemp"] = lo;
+    doc["maxTemp"] = hi;
 
     JsonArray arr = doc["profiles"].to<JsonArray>();
 
@@ -3416,6 +3692,15 @@ static void handleGetProfiles(AsyncWebServerRequest* request) {
         obj["mode"] = (int)profile.mode;
         obj["pointCount"] = profile.pointCount;
         obj["isActive"] = (i == activeIdx);
+        if (profile.pointCount) {
+            float low = profile.points[0].targetTemp, high = low;
+            for (uint8_t j = 1; j < profile.pointCount; ++j) {
+                low = std::min(low, profile.points[j].targetTemp);
+                high = std::max(high, profile.points[j].targetTemp);
+            }
+            obj["minTarget"] = low;
+            obj["maxTarget"] = high;
+        }
     }
 
     String response;
@@ -3423,16 +3708,12 @@ static void handleGetProfiles(AsyncWebServerRequest* request) {
     request->send(200, "application/json", response);
 }
 
-static void handleSetActiveProfile(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-    (void)index; (void)total;
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, data, len);
+static void handleSetActiveProfile(AsyncWebServerRequest* request, JsonVariantConst doc) {
 
-    if (err) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    if (sleep_mode() == MODE_ON || sleep_waiting_for_clock()) {
+        request->send(409, "application/json", "{\"error\":\"Use /api/session/profile during a session\"}");
         return;
     }
-
     if (doc["index"].is<int>()) {
         uint8_t profileIndex = doc["index"];
         if (profileIndex >= MAX_PROFILES) {
@@ -3445,33 +3726,3 @@ static void handleSetActiveProfile(AsyncWebServerRequest* request, uint8_t* data
         request->send(400, "application/json", "{\"error\":\"Missing index\"}");
     }
 }
-
-// Export mode getter for main control loop
-OperatingMode web_server_get_mode(void) {
-    return currentMode;
-}
-
-void web_server_set_mode(OperatingMode mode) {
-    if (mode == MODE_OFF) {
-        lastActivityTime = 0;
-        pid_set_occupied(false);
-    } else if (mode == MODE_ON && currentMode == MODE_OFF) {
-        // Starting session (e.g., restored from NVS on boot)
-        lastActivityTime = millis();
-    }
-    currentMode = mode;
-}
-
-// Last activity time for heartbeat auto-shutoff
-unsigned long web_server_get_last_activity(void) {
-    return lastActivityTime;
-}
-
-unsigned long web_server_get_auto_shutoff_ms(void) {
-    return autoShutoffMs;
-}
-
-void web_server_set_auto_shutoff_ms(unsigned long ms) {
-    autoShutoffMs = ms;
-}
-

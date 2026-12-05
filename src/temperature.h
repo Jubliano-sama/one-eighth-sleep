@@ -34,7 +34,7 @@ void temperature_read_all(void);
 // Returns NAN if no primary sensor or invalid reading
 float temperature_get(void);
 
-// Get the last cached primary temperature (thread-safe, no I/O)
+// Returns NAN for a missing reading or a sample older than five seconds.
 float temperature_get_cached(void);
 
 // Get the ambient sensor temperature

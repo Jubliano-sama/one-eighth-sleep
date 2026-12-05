@@ -28,6 +28,7 @@ void scheduler_init(void);
 void scheduler_loop(void);
 
 // Add/update/remove schedule entries
+bool scheduler_replace_all(const ScheduleEntry* replacement, size_t count);
 bool scheduler_add_entry(const ScheduleEntry* entry);
 void scheduler_clear_all(void);
 
@@ -38,11 +39,12 @@ bool scheduler_get_entry(size_t index, ScheduleEntry* entry);
 // Time management (used by other modules)
 void scheduler_get_time(int* hour, int* minute, int* second);
 
-// Sync time with NTP
-bool scheduler_sync_ntp(void);
+uint32_t scheduler_wake_epoch(time_t start, uint8_t hour, uint8_t minute, uint32_t afterMinutes);
+void scheduler_start_ntp();
+bool scheduler_is_time_valid(void);
 
 // Timezone management (POSIX format)
-void scheduler_set_timezone(const char* tz);
+bool scheduler_set_timezone(const char* tz);
 void scheduler_get_timezone(char* tz, size_t maxLen);
 
 #endif // SCHEDULER_H

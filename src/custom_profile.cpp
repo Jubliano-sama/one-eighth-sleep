@@ -1,8 +1,13 @@
 #include "custom_profile.h"
 #include "scheduler.h"
 #include "config.h"
+#include "pid.h"
 #include "sys_log.h"
 #include "temperature.h"
+
+#include <mutex>
+
+static std::recursive_mutex profileLock;
 
 // All profiles stored in memory
 static CustomProfile profiles[MAX_PROFILES];
@@ -16,10 +21,12 @@ static float currentProgress = -1.0f;
 static unsigned long lastLogTime = 0;
 
 // Session start time for elapsed-time profiles
-static unsigned long sleepStartMillis = 0;
+static uint32_t sleepStartMillis = 0;
+static int32_t elapsedOffsetSec = 0;
 
 // Pre-warming state
-static bool preWarmEnabled = false;
+static bool sessionUsesProfile = false;
+static uint16_t sessionWakeMinutes;
 static bool preWarming = false;
 
 // Helper: convert hour:minute to minutes since midnight
@@ -30,7 +37,7 @@ static int timeToMinutes(int hour, int minute) {
 // Helper: calculate sleep session duration in minutes
 static int getSleepDurationMinutes(void) {
     int bedtimeMin = timeToMinutes(profile->bedtimeHour, profile->bedtimeMinute);
-    int wakeMin = timeToMinutes(profile->wakeHour, profile->wakeMinute);
+    int wakeMin = sessionWakeMinutes;
 
     // Handle overnight sleep (e.g., 22:00 to 07:00)
     if (wakeMin <= bedtimeMin) {
@@ -38,35 +45,6 @@ static int getSleepDurationMinutes(void) {
     }
 
     return wakeMin - bedtimeMin;
-}
-
-// Helper: check if current time is within sleep window
-static bool isInSleepWindow(int currentMinutes, int* minutesIntoBed) {
-    int bedtimeMin = timeToMinutes(profile->bedtimeHour, profile->bedtimeMinute);
-    int wakeMin = timeToMinutes(profile->wakeHour, profile->wakeMinute);
-
-    // Handle overnight sleep
-    if (wakeMin <= bedtimeMin) {
-        // Sleep crosses midnight
-        if (currentMinutes >= bedtimeMin) {
-            // After bedtime, before midnight
-            *minutesIntoBed = currentMinutes - bedtimeMin;
-            return true;
-        } else if (currentMinutes < wakeMin) {
-            // After midnight, before wake
-            *minutesIntoBed = (24 * 60 - bedtimeMin) + currentMinutes;
-            return true;
-        }
-    } else {
-        // Same-day sleep (e.g., nap from 14:00 to 16:00)
-        if (currentMinutes >= bedtimeMin && currentMinutes < wakeMin) {
-            *minutesIntoBed = currentMinutes - bedtimeMin;
-            return true;
-        }
-    }
-
-    *minutesIntoBed = 0;
-    return false;
 }
 
 // Calculate target for elapsed-time mode (timeValue = minutes since sleep start)
@@ -153,9 +131,9 @@ static float calculatePercentBasedTarget(float progressPercent) {
     }
 
     // Interpolate between points
-    uint8_t prevPercent = profile->points[prevIdx].timeValue;
+    uint16_t prevPercent = profile->points[prevIdx].timeValue;
     float prevTemp = profile->points[prevIdx].targetTemp;
-    uint8_t nextPercent = profile->points[nextIdx].timeValue;
+    uint16_t nextPercent = profile->points[nextIdx].timeValue;
     float nextTemp = profile->points[nextIdx].targetTemp;
 
     if (nextPercent == prevPercent) {
@@ -167,6 +145,7 @@ static float calculatePercentBasedTarget(float progressPercent) {
 }
 
 void custom_profile_init(void) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     // Load all profiles from storage
     for (uint8_t i = 0; i < MAX_PROFILES; i++) {
         storage_get_custom_profile(&profiles[i], i);
@@ -185,8 +164,16 @@ void custom_profile_init(void) {
     }
 }
 
+int32_t custom_profile_get_elapsed_minutes() {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
+    if (!sessionUsesProfile || preWarming || !profile->pointCount) return -1;
+    int32_t elapsed = int32_t(uint32_t(millis() - sleepStartMillis) / 1000) + elapsedOffsetSec;
+    return elapsed > 0 ? elapsed / 60 : 0;
+}
+
 void custom_profile_loop(void) {
-    if (!profile->enabled || profile->pointCount == 0) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
+    if (!sessionUsesProfile || profile->pointCount == 0) {
         currentTarget = NAN;
         currentProgress = -1.0f;
         preWarming = false;
@@ -210,13 +197,7 @@ void custom_profile_loop(void) {
 
     if (profile->mode == PROFILE_MODE_ELAPSED) {
         // Elapsed-time: active only after session started
-        if (sleepStartMillis == 0) {
-            currentTarget = NAN;
-            currentProgress = -1.0f;
-            return;
-        }
-
-        int elapsedMinutes = (millis() - sleepStartMillis) / 60000;
+        int elapsedMinutes = custom_profile_get_elapsed_minutes();
         currentTarget = calculateElapsedTarget(elapsedMinutes);
 
         // Progress based on last point's time value
@@ -224,14 +205,8 @@ void custom_profile_loop(void) {
         currentProgress = lastTime > 0 ? (float)elapsedMinutes / lastTime : 1.0f;
     } else {
         // Percentage-based: uses session start time like elapsed mode
-        if (sleepStartMillis == 0) {
-            currentTarget = NAN;
-            currentProgress = -1.0f;
-            return;
-        }
-
         int sleepDuration = getSleepDurationMinutes();
-        int minutesIntoBed = (millis() - sleepStartMillis) / 60000;
+        int minutesIntoBed = custom_profile_get_elapsed_minutes();
         currentProgress = (float)minutesIntoBed / sleepDuration;
         // Progress can exceed 1.0 past the sleep window
         // calculatePercentBasedTarget holds last point's temp indefinitely
@@ -245,60 +220,82 @@ void custom_profile_loop(void) {
         if (profile->mode == PROFILE_MODE_PERCENT) {
             sys_log(LOG_INFO, "Profile progress: %.1f%%, target: %.1f°C", currentProgress * 100, currentTarget);
         } else {
-            int elapsedMin = (millis() - sleepStartMillis) / 60000;
+            int elapsedMin = custom_profile_get_elapsed_minutes();
             sys_log(LOG_INFO, "Profile elapsed %dh%02dm, target: %.1f°C", elapsedMin / 60, elapsedMin % 60, currentTarget);
         }
     }
 }
 
-void custom_profile_start_session(bool preWarm) {
-    preWarmEnabled = preWarm;
-    if (preWarm && profile->enabled && profile->pointCount > 0) {
-        // Start in pre-warm phase: target first point, don't start elapsed timer yet
-        preWarming = true;
-        sleepStartMillis = 0;
-        sys_log(LOG_INFO, "Pre-warming to %.1f°C for profile '%s'", profile->points[0].targetTemp, profile->name);
-    } else {
-        // No pre-warm: start profile immediately
-        preWarming = false;
-        sleepStartMillis = millis();
-        sys_log(LOG_INFO, "Sleep session started for profile '%s'", profile->name);
-    }
+void custom_profile_start_session(bool useProfile, bool preWarm, uint16_t wakeMinutes, uint32_t elapsedMs, int32_t offsetSec) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
+    sessionWakeMinutes = wakeMinutes;
+    elapsedOffsetSec = offsetSec;
+    sleepStartMillis = millis() - elapsedMs;
+    preWarming = useProfile && preWarm;
+    sessionUsesProfile = useProfile;
+    custom_profile_loop();
+}
+
+void custom_profile_stop_session() {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
+    sessionUsesProfile = false;
+    preWarming = false;
+    elapsedOffsetSec = 0;
+    currentTarget = NAN;
+    currentProgress = -1.0f;
 }
 
 void custom_profile_end_prewarm(void) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     if (!preWarming) return;
-    // Set start time BEFORE clearing preWarming flag to avoid race with
-    // custom_profile_loop() which checks sleepStartMillis == 0 when !preWarming
     sleepStartMillis = millis();
+    elapsedOffsetSec = 0;
     preWarming = false;
+    custom_profile_loop();
     sys_log(LOG_INFO, "Pre-warm ended by user, profile started for '%s'", profile->name);
 }
 
 bool custom_profile_is_prewarming(void) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     return preWarming;
 }
 
-void custom_profile_set(const CustomProfile* cfg, uint8_t index) {
-    if (index >= MAX_PROFILES) index = 0;
+bool custom_profile_points_valid(const CustomProfile& cfg) {
+    float lo, hi;
+    pid_get_temp_limits(&lo, &hi);
+    if (cfg.pointCount > MAX_PROFILE_POINTS) return false;
+    for (size_t i = 0; i < cfg.pointCount; ++i) {
+        const auto& pt = cfg.points[i];
+        if (!isfinite(pt.targetTemp) || pt.targetTemp < lo || pt.targetTemp > hi ||
+            (cfg.mode == PROFILE_MODE_PERCENT && pt.timeValue > 100)) return false;
+    }
+    return true;
+}
 
+bool custom_profile_set(const CustomProfile* cfg, uint8_t index) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
+    if ((sessionUsesProfile && index == activeProfileIndex && !cfg->pointCount) ||
+        index >= MAX_PROFILES || !custom_profile_points_valid(*cfg) || !storage_set_custom_profile(cfg, index)) return false;
     profiles[index] = *cfg;
-    storage_set_custom_profile(cfg, index);
 
     sys_log(LOG_INFO, "Profile %d '%s' set: %s, mode=%s, %d pts", index, cfg->name, cfg->enabled ? "on" : "off", cfg->mode == PROFILE_MODE_ELAPSED ? "elapsed" : "pct", cfg->pointCount);
 
     // Update active profile pointer if this is the active one
     if (index == activeProfileIndex) {
         profile = &profiles[index];
+        custom_profile_loop();
     }
+    return true;
 }
 
 void custom_profile_get(CustomProfile* cfg, uint8_t index) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     if (index >= MAX_PROFILES) index = 0;
     *cfg = profiles[index];
 }
 
 void custom_profile_set_active(uint8_t index) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     if (index >= MAX_PROFILES) index = 0;
     activeProfileIndex = index;
     profile = &profiles[index];
@@ -308,17 +305,21 @@ void custom_profile_set_active(uint8_t index) {
 }
 
 uint8_t custom_profile_get_active(void) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     return activeProfileIndex;
 }
 
 bool custom_profile_is_active(void) {
-    return profile->enabled && (preWarming || !isnan(currentTarget));
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
+    return sessionUsesProfile && (preWarming || !isnan(currentTarget));
 }
 
 float custom_profile_get_target(void) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     return currentTarget;
 }
 
 float custom_profile_get_progress(void) {
+    std::lock_guard<std::recursive_mutex> guard(profileLock);
     return currentProgress;
 }

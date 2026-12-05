@@ -206,7 +206,7 @@ void display_update(void) {
     int centerY = 70;
 
     // Temperature Value - clear area then draw
-    tft.fillRect(centerX - 36, centerY - 10, 56, 24, COLOR_BG);
+    tft.fillRect(centerX - 36, centerY - 10, 72, 24, COLOR_BG);
     tft.setTextColor(primaryColor, COLOR_BG);
     tft.setTextSize(3);
     tft.setCursor(centerX - 36, centerY - 10);
@@ -221,6 +221,7 @@ void display_update(void) {
     int blockY = 45;
     tft.setTextColor(ST77XX_WHITE, COLOR_BG);
     tft.setTextSize(2);
+    tft.fillRect(blockX + 4, blockY + 30, 35, 16, COLOR_BG);
     tft.setCursor(blockX + 4, blockY + 30);
     tft.printf("%.0f", targetTemp);
 
@@ -237,8 +238,7 @@ void display_update(void) {
     tft.print(mStr);
 
     // Power Bar
-    int pwrActive = (state.peltierDuty * 10) / 255;
-    if (pwrActive > 10) pwrActive = 10;
+    int pwrActive = (state.peltierDuty * 8 + 127) / 255;
 
     tft.setTextSize(1);
     tft.setTextColor(primaryColor, COLOR_BG);

@@ -1,7 +1,11 @@
 #include "storage.h"
 #include "config.h"
+#include "pid.h"
+#include "temp_safety.h"
 #include "sys_log.h"
 #include <Preferences.h>
+#include <mutex>
+static std::mutex curveLock;
 #include <ArduinoJson.h>
 
 static Preferences prefs;
@@ -30,16 +34,25 @@ void storage_clear_wifi_credentials(void) {
     prefs.remove("wifi_pass");
 }
 
-void storage_set_pid_gains(float kp, float ki, float kd) {
-    prefs.putFloat("pid_kp", kp);
-    prefs.putFloat("pid_ki", ki);
-    prefs.putFloat("pid_kd", kd);
+bool storage_set_pid_gains(float kp, float ki, float kd) {
+    return prefs.putFloat("pid_kp", kp) == sizeof(float) &&
+           prefs.putFloat("pid_ki", ki) == sizeof(float) &&
+           prefs.putFloat("pid_kd", kd) == sizeof(float);
 }
 
 void storage_get_pid_gains(float* kp, float* ki, float* kd) {
-    if (kp) *kp = prefs.getFloat("pid_kp", PID_KP);
-    if (ki) *ki = prefs.getFloat("pid_ki", PID_KI);
-    if (kd) *kd = prefs.getFloat("pid_kd", PID_KD);
+    if (kp) {
+        float value = prefs.getFloat("pid_kp", PID_KP);
+        *kp = pid_gain_valid(value) ? value : PID_KP;
+    }
+    if (ki) {
+        float value = prefs.getFloat("pid_ki", PID_KI);
+        *ki = pid_gain_valid(value) ? value : PID_KI;
+    }
+    if (kd) {
+        float value = prefs.getFloat("pid_kd", PID_KD);
+        *kd = pid_gain_valid(value) ? value : PID_KD;
+    }
 }
 
 void storage_set_target_temp(float temp) {
@@ -50,15 +63,16 @@ float storage_get_target_temp(void) {
     return prefs.getFloat("target_temp", TEMP_DEFAULT_TARGET);
 }
 
-void storage_set_mode(uint8_t mode) {
-    prefs.putUChar("mode", mode);
+bool storage_set_mode(uint8_t mode) {
+    if (prefs.putUChar("mode", mode) == 1) return true;
+    return mode == 0 && prefs.remove("mode");
 }
 
 uint8_t storage_get_mode(void) {
     return prefs.getUChar("mode", 0);
 }
 
-void storage_set_schedule(const ScheduleEntry* entries, size_t count) {
+bool storage_set_schedule(const ScheduleEntry* entries, size_t count) {
     JsonDocument doc;
     JsonArray arr = doc.to<JsonArray>();
 
@@ -74,8 +88,9 @@ void storage_set_schedule(const ScheduleEntry* entries, size_t count) {
     }
 
     String json;
-    serializeJson(doc, json);
-    prefs.putString("schedule", json);
+    const size_t expected = measureJson(doc);
+    return !doc.overflowed() && expected && serializeJson(doc, json) == expected &&
+           json.length() == expected && prefs.putString("schedule", json) == expected;
 }
 
 size_t storage_get_schedule(ScheduleEntry* entries, size_t maxCount) {
@@ -107,11 +122,11 @@ size_t storage_get_schedule(ScheduleEntry* entries, size_t maxCount) {
     return count;
 }
 
-void storage_set_thermal_alarm(uint8_t hour, uint8_t minute, float targetTemp, bool enabled) {
-    prefs.putUChar("alarm_h", hour);
-    prefs.putUChar("alarm_m", minute);
-    prefs.putFloat("alarm_t", targetTemp);
-    prefs.putBool("alarm_en", enabled);
+bool storage_set_thermal_alarm(uint8_t hour, uint8_t minute, float targetTemp, bool enabled) {
+    return prefs.putUChar("alarm_h", hour) == 1 &&
+           prefs.putUChar("alarm_m", minute) == 1 &&
+           prefs.putFloat("alarm_t", targetTemp) == sizeof(float) &&
+           prefs.putBool("alarm_en", enabled) == 1;
 }
 
 void storage_get_thermal_alarm(uint8_t* hour, uint8_t* minute, float* targetTemp, bool* enabled) {
@@ -121,8 +136,8 @@ void storage_get_thermal_alarm(uint8_t* hour, uint8_t* minute, float* targetTemp
     if (enabled) *enabled = prefs.getBool("alarm_en", false);
 }
 
-void storage_set_timezone(const char* tz) {
-    prefs.putString("timezone", tz);
+bool storage_set_timezone(const char* tz) {
+    return prefs.putString("timezone", tz) == strlen(tz);
 }
 
 void storage_get_timezone(char* tz, size_t maxLen) {
@@ -136,8 +151,8 @@ static const char* defaultProfileNames[MAX_PROFILES] = {
     "Profile 1", "Profile 2", "Profile 3", "Profile 4", "Profile 5"
 };
 
-void storage_set_custom_profile(const CustomProfile* profile, uint8_t index) {
-    if (index >= MAX_PROFILES) return;
+bool storage_set_custom_profile(const CustomProfile* profile, uint8_t index) {
+    if (index >= MAX_PROFILES) return false;
 
     JsonDocument doc;
 
@@ -161,9 +176,11 @@ void storage_set_custom_profile(const CustomProfile* profile, uint8_t index) {
 
     char key[16];
     snprintf(key, sizeof(key), "profile%d", index);
-    prefs.putString(key, json);
+    if (doc.overflowed() || !json.length() || json.length() != measureJson(doc) ||
+        prefs.putString(key, json) != json.length()) return false;
 
     sys_log(LOG_INFO, "Storage: profile %d '%s' saved: %d pts", index, profile->name, profile->pointCount);
+    return true;
 }
 
 void storage_get_custom_profile(CustomProfile* profile, uint8_t index) {
@@ -248,56 +265,76 @@ uint8_t storage_get_active_profile_index(void) {
     return prefs.getUChar("actprof", 0);
 }
 
-void storage_set_pump_safety_bypass(bool bypass) {
-    prefs.putBool("pump_bypass", bypass);
+bool storage_set_pump_safety_bypass(bool bypass) {
+    return prefs.putBool("pump_bypass", bypass) == 1;
 }
 
 bool storage_get_pump_safety_bypass(void) {
     return prefs.getBool("pump_bypass", false);
 }
 
-void storage_set_peltier_swapped(bool swapped) {
-    prefs.putBool("pelt_swap", swapped);
+bool storage_set_peltier_swapped(bool swapped) {
+    return prefs.putBool("pelt_swap", swapped) == 1;
 }
 
 bool storage_get_peltier_swapped(void) {
     return prefs.getBool("pelt_swap", false);
 }
 
-void storage_factory_reset(void) {
-    prefs.clear();
+bool storage_save_ff_curve(const String& json) {
+    std::lock_guard<std::mutex> guard(curveLock);
+    return json.length() && prefs.putString("ff_curve", json) == json.length();
+}
+String storage_load_ff_curve() {
+    std::lock_guard<std::mutex> guard(curveLock);
+    return prefs.getString("ff_curve", "");
+}
+bool storage_factory_reset(void) {
+    std::lock_guard<std::mutex> guard(curveLock);
+    if (!prefs.clear()) return false;
     sys_log(LOG_INFO, "Factory reset complete");
+    return true;
 }
 
-void storage_set_pump_runoff_ms(uint32_t ms) {
-    prefs.putUInt("pump_runoff", ms);
+bool storage_set_pump_runoff_ms(uint32_t ms) {
+    return prefs.putUInt("pump_runoff", ms) == sizeof(uint32_t);
 }
 
 uint32_t storage_get_pump_runoff_ms(void) {
     return prefs.getUInt("pump_runoff", PUMP_RUNOFF_MS);
 }
 
-void storage_set_auto_shutoff_hours(uint8_t hours) {
-    prefs.putUChar("auto_shutoff_h", hours);
+bool storage_set_auto_shutoff_hours(uint8_t hours) {
+    return prefs.putUChar("auto_shutoff_h", hours) == 1;
 }
 
 uint8_t storage_get_auto_shutoff_hours(void) {
     return prefs.getUChar("auto_shutoff_h", 12);
 }
 
-void storage_set_alarm_timings(uint8_t rampMinutes, uint8_t shutoffMinutes) {
-    prefs.putUChar("alarm_ramp", rampMinutes);
-    prefs.putUChar("alarm_shutoff", shutoffMinutes);
+bool storage_set_alarm_timings(uint32_t rampMinutes, uint32_t shutoffMinutes) {
+    return prefs.putUInt("alarm_ramp_m", rampMinutes) == sizeof(uint32_t) &&
+           prefs.putUInt("alarm_off_m", shutoffMinutes) == sizeof(uint32_t);
 }
 
-void storage_get_alarm_timings(uint8_t* rampMinutes, uint8_t* shutoffMinutes) {
-    if (rampMinutes) *rampMinutes = prefs.getUChar("alarm_ramp", THERMAL_ALARM_RAMP_MINUTES);
-    if (shutoffMinutes) *shutoffMinutes = prefs.getUChar("alarm_shutoff", THERMAL_ALARM_SHUTOFF_MINUTES);
+void storage_get_alarm_timings(uint32_t* rampMinutes, uint32_t* shutoffMinutes) {
+    uint32_t ramp = prefs.getUInt("alarm_ramp_m", UINT32_MAX);
+    uint32_t shutoff = prefs.getUInt("alarm_off_m", UINT32_MAX);
+
+    if (ramp == UINT32_MAX) {
+        ramp = prefs.getUChar("alarm_ramp", THERMAL_ALARM_RAMP_MINUTES);
+    }
+    if (shutoff == UINT32_MAX) {
+        shutoff = prefs.getUChar("alarm_shutoff", THERMAL_ALARM_SHUTOFF_MINUTES);
+    }
+
+    if (rampMinutes) *rampMinutes = std::min(ramp, ALARM_MAX_MINUTES);
+    if (shutoffMinutes) *shutoffMinutes = std::min(shutoff, ALARM_MAX_MINUTES);
 }
 
-void storage_set_alarm_pin(bool enabled, uint16_t durationSec) {
-    prefs.putBool("alarm_pin_en", enabled);
-    prefs.putUShort("alarm_pin_dur", durationSec);
+bool storage_set_alarm_pin(bool enabled, uint16_t durationSec) {
+    return prefs.putBool("alarm_pin_en", enabled) == 1 &&
+           prefs.putUShort("alarm_pin_dur", durationSec) == sizeof(uint16_t);
 }
 
 void storage_get_alarm_pin(bool* enabled, uint16_t* durationSec) {
@@ -305,28 +342,49 @@ void storage_get_alarm_pin(bool* enabled, uint16_t* durationSec) {
     if (durationSec) *durationSec = prefs.getUShort("alarm_pin_dur", 60);
 }
 
-void storage_set_temp_limits(float minTemp, float maxTemp) {
-    prefs.putFloat("temp_min", minTemp);
-    prefs.putFloat("temp_max", maxTemp);
+bool storage_set_temp_limits(float minTemp, float maxTemp) {
+    return prefs.putFloat("temp_min", minTemp) == sizeof(float) &&
+           prefs.putFloat("temp_max", maxTemp) == sizeof(float);
 }
 
 void storage_get_temp_limits(float* minTemp, float* maxTemp) {
-    if (minTemp) *minTemp = prefs.getFloat("temp_min", TEMP_MIN);
-    if (maxTemp) *maxTemp = prefs.getFloat("temp_max", TEMP_MAX);
+    float lo = prefs.getFloat("temp_min", TEMP_MIN);
+    float hi = prefs.getFloat("temp_max", TEMP_MAX);
+    if (!temp_safety_limits_valid(lo, hi)) { lo = TEMP_MIN; hi = TEMP_MAX; }
+    float safeLo, safeHi;
+    storage_get_safety_temp_limits(&safeLo, &safeHi);
+    lo = std::max(lo, safeLo);
+    hi = std::min(hi, safeHi);
+    if (lo >= hi) { lo = safeLo; hi = safeHi; }
+    if (minTemp) *minTemp = lo;
+    if (maxTemp) *maxTemp = hi;
 }
 
-void storage_set_switchover(float threshold) {
-    prefs.putFloat("switchover", threshold);
+bool storage_set_safety_temp_limits(float minTemp, float maxTemp) {
+    return prefs.putFloat("safe_min", minTemp) == sizeof(float) &&
+           prefs.putFloat("safe_max", maxTemp) == sizeof(float);
+}
+
+void storage_get_safety_temp_limits(float* minTemp, float* maxTemp) {
+    float lo = prefs.getFloat("safe_min", TEMP_SAFE_MIN);
+    float hi = prefs.getFloat("safe_max", TEMP_SAFE_MAX);
+    if (!temp_safety_limits_valid(lo, hi)) { lo = TEMP_SAFE_MIN; hi = TEMP_SAFE_MAX; }
+    if (minTemp) *minTemp = lo;
+    if (maxTemp) *maxTemp = hi;
+}
+
+bool storage_set_switchover(float threshold) {
+    return prefs.putFloat("switchover", threshold) == sizeof(float);
 }
 
 float storage_get_switchover(void) {
     return prefs.getFloat("switchover", 2.5f);
 }
 
-void storage_set_feedforward(float heatGain, float coolGain) {
-    prefs.putFloat("ff_heat", heatGain);
-    prefs.putFloat("ff_cool", coolGain);
-    prefs.remove("ff_gain");  // Remove legacy single-gain key
+bool storage_set_feedforward(float heatGain, float coolGain) {
+    return prefs.putFloat("ff_heat", heatGain) == sizeof(float) &&
+           prefs.putFloat("ff_cool", coolGain) == sizeof(float) &&
+           (!prefs.isKey("ff_gain") || prefs.remove("ff_gain"));
 }
 
 void storage_get_feedforward(float* heatGain, float* coolGain) {
@@ -341,24 +399,24 @@ void storage_get_feedforward(float* heatGain, float* coolGain) {
     if (coolGain) *coolGain = prefs.getFloat("ff_cool", 0.0f);
 }
 
-void storage_set_ambient(float temp) {
-    prefs.putFloat("ambient", temp);
+bool storage_set_ambient(float temp) {
+    return prefs.putFloat("ambient", temp) == sizeof(float);
 }
 
 float storage_get_ambient(void) {
     return prefs.getFloat("ambient", 20.0f);
 }
 
-void storage_set_integral_clamp(float clamp) {
-    prefs.putFloat("i_clamp", clamp);
+bool storage_set_integral_clamp(float clamp) {
+    return prefs.putFloat("i_clamp", clamp) == sizeof(float);
 }
 
 float storage_get_integral_clamp(void) {
     return prefs.getFloat("i_clamp", 0.3f);
 }
 
-void storage_set_body_heat(float offset) {
-    prefs.putFloat("body_heat", offset);
+bool storage_set_body_heat(float offset) {
+    return prefs.putFloat("body_heat", offset) == sizeof(float);
 }
 
 float storage_get_body_heat(void) {
@@ -367,11 +425,42 @@ float storage_get_body_heat(void) {
 
 void storage_set_sensor_role(uint8_t role, const uint8_t* address) {
     const char* key = (role == 1) ? "sens_pri" : "sens_amb";
-    prefs.putBytes(key, address, 8);
+    if (role == 1 || role == 2) prefs.putBytes(key, address, 8);
+}
+
+void storage_clear_sensor_role(uint8_t role) {
+    if (role == 1 || role == 2) prefs.remove(role == 1 ? "sens_pri" : "sens_amb");
 }
 
 bool storage_get_sensor_role(uint8_t role, uint8_t* address) {
     const char* key = (role == 1) ? "sens_pri" : "sens_amb";
     size_t len = prefs.getBytes(key, address, 8);
     return (len == 8);
+}
+
+bool storage_load_night(SleepCheckpoint& night) {
+    SleepCheckpoint saved;
+    // V1 ends after the three flags and their trailing alignment byte.
+    const bool legacy = !prefs.isKey("night_v2");
+    const char* key = legacy ? "night_v1" : "night_v2";
+    const size_t size = prefs.getBytesLength(key);
+    if (legacy ? size != offsetof(SleepCheckpoint, profileOffsetSec) :
+        (size != offsetof(SleepCheckpoint, wakeEpoch) && size != sizeof(saved))) return false;
+    if (prefs.getBytes(key, &saved, size) != size ||
+        saved.version != (legacy ? 1u : 2u) || saved.warmSteps < -20 || saved.warmSteps > 20 ||
+        saved.profileOffsetSec < -int32_t(UINT32_MAX / 1000) || saved.profileOffsetSec > 86400 || saved.settings.profileIndex >= MAX_PROFILES ||
+        saved.rampSeconds > 255U * 60 || !isfinite(saved.rampFrom) ||
+        (saved.shutoffMinutes != UINT32_MAX && saved.shutoffMinutes > ALARM_MAX_MINUTES) ||
+        saved.settings.preMinutes > ALARM_MAX_MINUTES || saved.settings.wakeHour > 23 || saved.settings.wakeMinute > 59 ||
+        !isfinite(saved.settings.target) || !isfinite(saved.settings.alarmTarget)) return false;
+    if (legacy) {
+        saved.version = 2;
+        saved.warmSteps = saved.warmUntil ? 1 : 0;
+    }
+    night = saved;
+    return true;
+}
+
+bool storage_save_night(const SleepCheckpoint& night) {
+    return prefs.putBytes("night_v2", &night, sizeof(night)) == sizeof(night);
 }

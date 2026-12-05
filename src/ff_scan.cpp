@@ -1,15 +1,16 @@
 #include "ff_scan.h"
+#include "sleep_session.h"
 #include "pid.h"
 #include "temperature.h"
 #include "actuators.h"
 #include "sys_log.h"
-#include <Preferences.h>
+#include <mutex>
+#include <atomic>
 #include <ArduinoJson.h>
 
-static Preferences ffPrefs;
+static std::mutex scanLock, startLock;
 
 static void save_ff_curve(const FFScanPoint* points, uint8_t count) {
-    ffPrefs.begin("eightsleep", false);
     JsonDocument doc;
     doc["count"] = count;
     JsonArray arr = doc["points"].to<JsonArray>();
@@ -24,15 +25,12 @@ static void save_ff_curve(const FFScanPoint* points, uint8_t count) {
     }
     String json;
     serializeJson(doc, json);
-    ffPrefs.putString("ff_curve", json);
-    ffPrefs.end();
+    if (!storage_save_ff_curve(json)) { sys_log(LOG_ERROR, "FF curve save failed"); return; }
     sys_log(LOG_INFO, "FF curve saved: %d points", count);
 }
 
 static uint8_t load_ff_curve(FFScanPoint* points, uint8_t maxCount) {
-    ffPrefs.begin("eightsleep", true);
-    String json = ffPrefs.getString("ff_curve", "");
-    ffPrefs.end();
+    String json = storage_load_ff_curve();
     if (json.length() == 0) return 0;
     
     JsonDocument doc;
@@ -57,62 +55,61 @@ static uint8_t load_ff_curve(FFScanPoint* points, uint8_t maxCount) {
         points[i].samples = pt["n"] | 0;
         i++;
     }
-    return count;
+    return i;
 }
-
-// External declarations from web_server.cpp and main.cpp
-typedef enum { MODE_OFF = 0, MODE_ON = 1 } OperatingMode;
-extern void web_server_set_mode(OperatingMode mode);
-extern OperatingMode web_server_get_mode(void);
 
 static FFScanPoint results[FF_SCAN_MAX_POINTS];
 static uint8_t resultCount = 0;
 
-static volatile bool scanRunning = false;
-static volatile bool scanAbort = false;
-static volatile bool scanDone = false;
-static volatile uint8_t scanCurrentStep = 0;
-static volatile uint8_t scanTotalSteps = 0;
-static volatile char scanPhase[12] = "idle";
-static volatile uint32_t scanPhaseRemaining = 0;
+static bool scanRunning = false;
+static std::atomic<bool> scanAbort{false};
+static bool scanDone = false;
+static uint8_t scanCurrentStep = 0;
+static uint8_t scanTotalSteps = 0;
+static char scanPhase[12] = "idle";
+static uint32_t scanPhaseRemaining = 0;
 
 // Scan parameters (set before task starts)
 static float scanFrom, scanTo, scanStep;
 static uint32_t scanSettleMs, scanMeasureMs;
-static float scanOriginalTarget;
-static OperatingMode scanOriginalMode = MODE_OFF;
+
 
 static TaskHandle_t scanTaskHandle = NULL;
 
 static void setPhase(const char* phase) {
-    strncpy((char*)scanPhase, phase, sizeof(scanPhase) - 1);
-    ((char*)scanPhase)[sizeof(scanPhase) - 1] = '\0';
+    std::lock_guard<std::mutex> guard(scanLock);
+    strncpy(scanPhase, phase, sizeof(scanPhase) - 1);
+    scanPhase[sizeof(scanPhase) - 1] = '\0';
 }
 
 static void ffScanTask(void* parameter) {
     (void)parameter;
 
-    // Enable system mode for PID control
-    web_server_set_mode(MODE_ON);
-
     sys_log(LOG_INFO, "FF scan started: %.1f to %.1f step %.1f", scanFrom, scanTo, scanStep);
 
     for (uint8_t si = 0; si < scanTotalSteps && !scanAbort; si++) {
-        scanCurrentStep = si;
+        { std::lock_guard<std::mutex> guard(scanLock); scanCurrentStep = si; }
         float target = scanFrom + si * scanStep;
         if (target > scanTo + 0.01f) break;
 
         // Set target
-        pid_set_setpoint(target);
+        if (!sleep_scan_target(target)) break;
 
         // Wait to reach target, then settle
         setPhase("reaching");
+        const uint32_t reachStart = millis();
         bool reached = false;
         uint32_t settleStart = 0;
         while (!scanAbort) {
-            pid_set_setpoint(target);  // Re-apply to prevent override
+            if (!sleep_scan_target(target)) break;
             float temp = temperature_get_cached();
-            if (!isnan(temp) && fabsf(temp - target) <= 0.3f) {
+            bool inRange = isfinite(temp) && fabsf(temp - target) <= 0.3f;
+            if ((!inRange || !reached) && uint32_t(millis() - reachStart) >= 30 * 60000UL) {
+                scanAbort = true;
+                sys_log(LOG_ERROR, "FF scan timed out reaching %.1f", target);
+                break;
+            }
+            if (inRange) {
                 if (!reached) {
                     reached = true;
                     settleStart = millis();
@@ -120,14 +117,14 @@ static void ffScanTask(void* parameter) {
                 }
                 uint32_t elapsed = millis() - settleStart;
                 if (elapsed >= scanSettleMs) break;
-                scanPhaseRemaining = (scanSettleMs - elapsed) / 1000;
+                { std::lock_guard<std::mutex> guard(scanLock); scanPhaseRemaining = (scanSettleMs - elapsed) / 1000; }
             } else {
                 // Drifted away from target, reset settle timer
                 if (reached) {
                     reached = false;
                     setPhase("reaching");
                 }
-                scanPhaseRemaining = scanSettleMs / 1000;
+                { std::lock_guard<std::mutex> guard(scanLock); scanPhaseRemaining = scanSettleMs / 1000; }
             }
             vTaskDelay(pdMS_TO_TICKS(2000));
         }
@@ -136,18 +133,18 @@ static void ffScanTask(void* parameter) {
         // Measure phase
         setPhase("measuring");
         float sumPower = 0, sumAmbient = 0, sumTemp = 0;
-        uint8_t sampleCount = 0;
-        uint32_t measureEnd = millis() + scanMeasureMs;
+        uint16_t sampleCount = 0;
+        uint32_t measureStart = millis();
 
-        while (millis() < measureEnd && !scanAbort) {
-            scanPhaseRemaining = (measureEnd - millis()) / 1000;
-            pid_set_setpoint(target);  // Re-apply
+        while (uint32_t(millis() - measureStart) < scanMeasureMs && !scanAbort) {
+            { std::lock_guard<std::mutex> guard(scanLock); scanPhaseRemaining = (scanMeasureMs - uint32_t(millis() - measureStart)) / 1000; }
+            if (!sleep_scan_target(target)) break;
 
             float temp = temperature_get_cached();
             float ambient = temperature_get_ambient();
             ActuatorState astate = actuators_get_state();
 
-            if (!isnan(temp) && !isnan(ambient)) {
+            if (astate.enabled && !astate.pumpFailed && pump_flow_permitted() && isfinite(temp) && isfinite(ambient)) {
                 float power = (float)astate.peltierDuty * 100.0f / 255.0f;
                 if (astate.peltierMode == 2) power = -power;
                 else if (astate.peltierMode == 0) power = 0;
@@ -163,6 +160,7 @@ static void ffScanTask(void* parameter) {
         if (scanAbort) break;
 
         // Store result
+        std::lock_guard<std::mutex> guard(scanLock);
         FFScanPoint* pt = &results[si];
         pt->target = target;
         pt->samples = sampleCount;
@@ -185,51 +183,55 @@ static void ffScanTask(void* parameter) {
                 isnan(pt->ff) ? "N/A" : String(pt->ff, 2).c_str());
     }
 
-    // Restore original target and mode
-    pid_set_setpoint(scanOriginalTarget);
-    web_server_set_mode(scanOriginalMode);
-
-    if (scanAbort) {
-        sys_log(LOG_INFO, "FF scan aborted at step %d/%d, target restored to %.1f",
-                scanCurrentStep + 1, scanTotalSteps, scanOriginalTarget);
-    } else {
-        sys_log(LOG_INFO, "FF scan complete: %d points, target restored to %.1f",
-                resultCount, scanOriginalTarget);
-        save_ff_curve(results, resultCount);
+    {
+        std::lock_guard<std::mutex> guard(scanLock);
+        if (!scanAbort) save_ff_curve(results, resultCount);
+        strcpy(scanPhase, "done");
+        scanPhaseRemaining = 0;
+        scanDone = true;
     }
-
-    setPhase("done");
-    scanPhaseRemaining = 0;
-    scanRunning = false;
-    scanDone = true;
-    scanTaskHandle = NULL;
+    sleep_set_scan_active(false);
+    {
+        std::lock_guard<std::mutex> guard(scanLock);
+        scanRunning = false;
+        scanTaskHandle = nullptr;
+    }
     vTaskDelete(NULL);
 }
 
 bool ff_scan_start(float fromTemp, float toTemp, float stepTemp,
                    uint32_t settleMinutes, uint32_t measureMinutes) {
-    if (scanRunning) return false;
-    if (fromTemp >= toTemp || stepTemp < 0.5f) return false;
+    std::lock_guard<std::mutex> startGuard(startLock);
+    {
+        std::lock_guard<std::mutex> guard(scanLock);
+        if (scanRunning) return false;
+        scanAbort = false;
+    }
+    float lo, hi;
+    pid_get_temp_limits(&lo, &hi);
+    if (!isfinite(fromTemp) || !isfinite(toTemp) || !isfinite(stepTemp) ||
+        fromTemp < lo || toTemp > hi || fromTemp >= toTemp || stepTemp < 0.5f ||
+        settleMinutes < 1 || settleMinutes > 60 || measureMinutes < 1 || measureMinutes > 60)
+        return false;
 
-    uint8_t steps = (uint8_t)((toTemp - fromTemp) / stepTemp + 1.5f);
-    if (steps > FF_SCAN_MAX_POINTS) steps = FF_SCAN_MAX_POINTS;
+    uint8_t steps = (uint8_t)fminf(FF_SCAN_MAX_POINTS, (toTemp - fromTemp) / stepTemp + 1.5f);
     if (steps == 0) return false;
 
+    if (!sleep_set_scan_active(true)) return false;
+
+    std::unique_lock<std::mutex> guard(scanLock);
     // Store params
     scanFrom = fromTemp;
     scanTo = toTemp;
     scanStep = stepTemp;
     scanSettleMs = settleMinutes * 60000UL;
     scanMeasureMs = measureMinutes * 60000UL;
-    scanOriginalTarget = pid_get_setpoint();
-    scanOriginalMode = web_server_get_mode();
     scanTotalSteps = steps;
     scanCurrentStep = 0;
     resultCount = 0;
-    scanAbort = false;
     scanRunning = true;
     scanDone = false;
-    setPhase("starting");
+    strcpy(scanPhase, "starting");
 
     BaseType_t ret = xTaskCreatePinnedToCore(
         ffScanTask,
@@ -244,6 +246,8 @@ bool ff_scan_start(float fromTemp, float toTemp, float stepTemp,
     if (ret != pdPASS) {
         sys_log(LOG_ERROR, "FF scan: failed to create task");
         scanRunning = false;
+        guard.unlock();
+        sleep_set_scan_active(false);
         return false;
     }
 
@@ -251,21 +255,18 @@ bool ff_scan_start(float fromTemp, float toTemp, float stepTemp,
 }
 
 void ff_scan_stop(void) {
-    if (scanRunning) {
-        scanAbort = true;
-    }
+    std::lock_guard<std::mutex> guard(scanLock);
+    scanAbort = true;
 }
 
-void ff_scan_get_status(FFScanStatus* status) {
+uint8_t ff_scan_snapshot(FFScanStatus* status, FFScanPoint* out, uint8_t maxCount) {
+    std::lock_guard<std::mutex> guard(scanLock);
     status->running = scanRunning;
     status->done = scanDone;
     status->currentStep = scanCurrentStep;
     status->totalSteps = scanTotalSteps;
     strncpy(status->phase, (const char*)scanPhase, sizeof(status->phase));
     status->phaseRemainingSec = scanPhaseRemaining;
-}
-
-uint8_t ff_scan_get_results(FFScanPoint* out, uint8_t maxCount) {
     uint8_t count = resultCount;
     if (count > maxCount) count = maxCount;
     memcpy(out, results, count * sizeof(FFScanPoint));
@@ -273,6 +274,7 @@ uint8_t ff_scan_get_results(FFScanPoint* out, uint8_t maxCount) {
 }
 
 void ff_scan_init(void) {
+    std::lock_guard<std::mutex> guard(scanLock);
     resultCount = load_ff_curve(results, FF_SCAN_MAX_POINTS);
     if (resultCount > 0) {
         scanDone = true;

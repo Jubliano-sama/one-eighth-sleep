@@ -1,8 +1,12 @@
 #include "wifi_manager.h"
 #include "config.h"
+#include "scheduler.h"
 #include "storage.h"
 #include "sys_log.h"
 #include <WiFi.h>
+#include <mutex>
+#include <atomic>
+static std::recursive_mutex wifiLock;
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <esp_wifi.h>
@@ -10,7 +14,7 @@
 static DNSServer dnsServer;
 static bool dnsRunning = false;
 
-static WiFiState currentState = WIFI_STATE_DISCONNECTED;
+static std::atomic<WiFiState> currentState{WIFI_STATE_DISCONNECTED};
 static char storedSSID[64] = "";
 static char storedPassword[64] = "";
 static unsigned long connectStartTime = 0;
@@ -18,6 +22,7 @@ static unsigned long lastReconnectAttempt = 0;
 static const unsigned long RECONNECT_INTERVAL = 30000;  // 30 seconds
 
 void wifi_init(void) {
+    std::lock_guard<std::recursive_mutex> guard(wifiLock);
     WiFi.mode(WIFI_STA);
     WiFi.setTxPower(WIFI_POWER_19_5dBm);  // Max TX power
     WiFi.setSleep(WIFI_PS_NONE);           // Disable power saving entirely
@@ -38,7 +43,28 @@ void wifi_init(void) {
     }
 }
 
+static void finish_sta_connection() {
+    if (dnsRunning) {
+        dnsServer.stop();
+        dnsRunning = false;
+        MDNS.end();
+        WiFi.mode(WIFI_STA);
+    }
+    currentState = WIFI_STATE_CONNECTED;
+    scheduler_start_ntp();
+    sys_log(LOG_INFO, "WiFi connected: %s", WiFi.localIP().toString().c_str());
+
+    // Start mDNS (fresh - was ended in wifi_connect_sta or on disconnect)
+    if (MDNS.begin(WIFI_HOSTNAME)) {
+        MDNS.addService("http", "tcp", HTTP_PORT);
+        sys_log(LOG_INFO, "mDNS started: %s.local", WIFI_HOSTNAME);
+    } else {
+        sys_log(LOG_ERROR, "mDNS failed to start");
+    }
+}
+
 void wifi_loop(void) {
+    std::lock_guard<std::recursive_mutex> guard(wifiLock);
     // Process captive portal DNS requests in AP mode
     if (dnsRunning) {
         dnsServer.processNextRequest();
@@ -47,16 +73,7 @@ void wifi_loop(void) {
     switch (currentState) {
         case WIFI_STATE_CONNECTING:
             if (WiFi.status() == WL_CONNECTED) {
-                currentState = WIFI_STATE_CONNECTED;
-                sys_log(LOG_INFO, "WiFi connected: %s", WiFi.localIP().toString().c_str());
-
-                // Start mDNS (fresh - was ended in wifi_connect_sta or on disconnect)
-                if (MDNS.begin(WIFI_HOSTNAME)) {
-                    MDNS.addService("http", "tcp", HTTP_PORT);
-                    sys_log(LOG_INFO, "mDNS started: %s.local", WIFI_HOSTNAME);
-                } else {
-                    sys_log(LOG_ERROR, "mDNS failed to start");
-                }
+                finish_sta_connection();
             } else if (millis() - connectStartTime > WIFI_CONNECT_TIMEOUT_MS) {
                 sys_log(LOG_WARN, "WiFi connection timeout, switching to AP");
                 wifi_start_ap();
@@ -81,7 +98,13 @@ void wifi_loop(void) {
             break;
 
         case WIFI_STATE_AP_MODE:
-            // Nothing to do, AP is running
+            if (storedSSID[0] && WiFi.status() == WL_CONNECTED) {
+                finish_sta_connection();
+            } else if (storedSSID[0] && millis() - lastReconnectAttempt >= WIFI_AP_RETRY_MS) {
+                WiFi.mode(WIFI_AP_STA);
+                WiFi.begin(storedSSID, storedPassword);
+                lastReconnectAttempt = millis();
+            }
             break;
     }
 }
@@ -109,6 +132,7 @@ int wifi_get_rssi(void) {
 }
 
 void wifi_set_credentials(const char* ssid, const char* password) {
+    std::lock_guard<std::recursive_mutex> guard(wifiLock);
     strncpy(storedSSID, ssid, sizeof(storedSSID) - 1);
     strncpy(storedPassword, password, sizeof(storedPassword) - 1);
 
@@ -119,6 +143,7 @@ void wifi_set_credentials(const char* ssid, const char* password) {
 }
 
 void wifi_start_ap(void) {
+    std::lock_guard<std::recursive_mutex> guard(wifiLock);
     // Clean up mDNS before mode switch
     MDNS.end();
 
@@ -144,6 +169,7 @@ void wifi_start_ap(void) {
     dnsServer.start(53, "*", apIP);
     dnsRunning = true;
 
+    lastReconnectAttempt = millis();
     currentState = WIFI_STATE_AP_MODE;
 
     sys_log(LOG_INFO, "WiFi AP started: %s", WIFI_AP_SSID);
@@ -156,6 +182,7 @@ void wifi_start_ap(void) {
 }
 
 void wifi_connect_sta(void) {
+    std::lock_guard<std::recursive_mutex> guard(wifiLock);
     if (strlen(storedSSID) == 0) {
         sys_log(LOG_WARN, "WiFi: no SSID configured");
         return;
@@ -182,6 +209,7 @@ void wifi_connect_sta(void) {
 }
 
 void wifi_reset(void) {
+    std::lock_guard<std::recursive_mutex> guard(wifiLock);
     storedSSID[0] = '\0';
     storedPassword[0] = '\0';
 

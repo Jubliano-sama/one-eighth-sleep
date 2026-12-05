@@ -4,30 +4,31 @@
 #include "config.h"
 #include "sys_log.h"
 
+#include <mutex>
+
+static std::mutex alarmLock;
 static ThermalAlarmConfig config = {
     .enabled = false,
     .hour = 7,
     .minute = 0,
     .targetTemp = 28.0f,
     .rampMinutes = THERMAL_ALARM_RAMP_MINUTES,
-    .shutoffMinutes = config.shutoffMinutes
+    .shutoffMinutes = THERMAL_ALARM_SHUTOFF_MINUTES
 };
 
-static bool alarmActive = false;
-static bool alarmSnoozed = false;
-static bool shouldShutoff = false;
+static bool alarmActive, shouldShutoff;
 static float currentTarget = NAN;
-static unsigned long lastLogTime = 0;
+static bool alarmPinEnabled, alarmPinActive;
+static uint16_t alarmPinDuration = 60;
+static uint32_t alarmPinStartTime, wakeEpoch, snoozedEpoch, lastPinEpoch;
 
-// Alarm pin (buzzer/vibration) state
-static bool alarmPinEnabled = false;
-static uint16_t alarmPinDuration = 60;   // seconds
-static bool alarmPinActive = false;
-static unsigned long alarmPinStartTime = 0;
-static bool alarmPinTriggeredToday = false;
-static bool loggedActivation = false;
+static void lower_pin() {
+    digitalWrite(PIN_ALARM_OUT, LOW);
+    alarmPinActive = false;
+}
 
 void thermal_alarm_init(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     // Load from storage
     storage_get_thermal_alarm(&config.hour, &config.minute,
                               &config.targetTemp, &config.enabled);
@@ -37,130 +38,74 @@ void thermal_alarm_init(void) {
     // Initialize alarm pin GPIO
     pinMode(PIN_ALARM_OUT, OUTPUT);
     digitalWrite(PIN_ALARM_OUT, LOW);
+    wakeEpoch = snoozedEpoch = lastPinEpoch = 0;
 
     sys_log(LOG_INFO, "Thermal alarm init: %02d:%02d, %.1f°C, %s", config.hour, config.minute, config.targetTemp, config.enabled ? "enabled" : "disabled");
 }
 
-void thermal_alarm_loop(void) {
-    if (!config.enabled || alarmSnoozed) {
-        alarmActive = false;
-        currentTarget = NAN;
-        shouldShutoff = false;
-        return;
+static void evaluate_locked() {
+    time_t now = time(nullptr);
+    bool armed = wakeEpoch && config.enabled && now > 1700000000;
+    int64_t since = int64_t(now) - wakeEpoch;
+    bool elapsed = since >= int64_t(config.shutoffMinutes) * 60;
+    shouldShutoff = armed && elapsed;
+    bool audible = armed && snoozedEpoch != wakeEpoch && alarmPinEnabled && since >= 0 &&
+                   (!elapsed || (config.shutoffMinutes == 0 && since == 0));
+    if (alarmPinActive && (!audible || uint32_t(millis() - alarmPinStartTime) >= alarmPinDuration * 1000UL))
+        lower_pin();
+    if (audible && wakeEpoch > lastPinEpoch && alarmPinDuration) {
+        lastPinEpoch = wakeEpoch;
+        alarmPinStartTime = millis();
+        alarmPinActive = true;
+        digitalWrite(PIN_ALARM_OUT, HIGH);
     }
-
-    int hour, minute, second;
-    scheduler_get_time(&hour, &minute, &second);
-
-    // Calculate time relative to alarm
-    int currentMinutes = hour * 60 + minute;
-    int alarmMinutes = config.hour * 60 + config.minute;
-
-    // Calculate minutes since/until alarm (negative = after alarm)
-    int minutesDiff = alarmMinutes - currentMinutes;
-
-    // Handle day wrap - if diff is large, we're near midnight transition
-    if (minutesDiff > 12 * 60) {
-        minutesDiff -= 24 * 60;  // e.g., alarm at 1:00, current at 23:00 -> -2 hours until
-    } else if (minutesDiff < -12 * 60) {
-        minutesDiff += 24 * 60;  // e.g., alarm at 23:00, current at 1:00 -> 2 hours after
-    }
-
-    // Phase 1: Step change period (20 min before alarm to alarm time)
-    // Immediately jump to alarm target temperature (no gradual ramp)
-    if (minutesDiff > 0 && minutesDiff <= config.rampMinutes) {
-        alarmActive = true;
-        shouldShutoff = false;
-
-        // Immediate step change to alarm target
-        currentTarget = config.targetTemp;
-
-        // Log once when alarm activates
-        if (!loggedActivation) {
-            loggedActivation = true;
-            sys_log(LOG_INFO, "Thermal alarm active: step to %.1f°C", currentTarget);
-        }
-    }
-    // Phase 2: Post-alarm active period (alarm time to 30 min after)
-    else if (minutesDiff <= 0 && minutesDiff > -config.shutoffMinutes) {
-        alarmActive = true;
-        shouldShutoff = false;
-        currentTarget = config.targetTemp;
-
-        // Trigger alarm pin at exact wake time (if enabled and not already triggered today)
-        if (alarmPinEnabled && !alarmPinTriggeredToday && !alarmSnoozed) {
-            if (!alarmPinActive) {
-                alarmPinActive = true;
-                alarmPinStartTime = millis();
-                alarmPinTriggeredToday = true;
-                digitalWrite(PIN_ALARM_OUT, HIGH);
-                sys_log(LOG_INFO, "Alarm pin activated (wake time)");
-            }
-        }
-
-        // Turn off alarm pin after duration
-        if (alarmPinActive && (millis() - alarmPinStartTime >= alarmPinDuration * 1000UL)) {
-            alarmPinActive = false;
-            digitalWrite(PIN_ALARM_OUT, LOW);
-            sys_log(LOG_INFO, "Alarm pin deactivated");
-        }
-
-        // Log every 5 minutes to avoid spam
-        if (millis() - lastLogTime > 300000) {
-            lastLogTime = millis();
-            sys_log(LOG_INFO, "Thermal alarm: %.1f°C (%d min post-alarm)", currentTarget, -minutesDiff);
-        }
-    }
-    // Phase 3: Auto-shutoff (30+ min after alarm)
-    else if (minutesDiff <= -config.shutoffMinutes && minutesDiff > -60) {
-        // Signal shutoff for 30 minutes after shutoff point
-        if (!shouldShutoff) {
-            sys_log(LOG_INFO, "Thermal alarm auto-shutoff");
-        }
-        alarmActive = false;
-        shouldShutoff = true;
-        currentTarget = NAN;
-    }
-    // Phase 4: Outside alarm window
-    else {
-        alarmActive = false;
-        shouldShutoff = false;
-        currentTarget = NAN;
-        loggedActivation = false;
-
-        // Turn off alarm pin if outside window
-        if (alarmPinActive) {
-            alarmPinActive = false;
-            digitalWrite(PIN_ALARM_OUT, LOW);
-        }
-
-        // Reset snooze and alarm pin trigger at midnight
-        if (hour == 0 && minute < 2) {
-            alarmSnoozed = false;
-            alarmPinTriggeredToday = false;
-        }
-    }
+    alarmActive = armed && !elapsed && snoozedEpoch != wakeEpoch && since >= -int64_t(config.rampMinutes) * 60;
+    currentTarget = alarmActive ? config.targetTemp : NAN;
 }
 
-void thermal_alarm_set(const ThermalAlarmConfig* cfg) {
+void thermal_alarm_arm(uint32_t occurrence) {
+    std::lock_guard<std::mutex> guard(alarmLock);
+    if (wakeEpoch != occurrence) lower_pin();
+    wakeEpoch = occurrence;
+    evaluate_locked();
+}
+
+void thermal_alarm_tick_pin() {
+    std::lock_guard<std::mutex> guard(alarmLock);
+    if (alarmPinActive && uint32_t(millis() - alarmPinStartTime) >= alarmPinDuration * 1000UL) lower_pin();
+}
+
+void thermal_alarm_loop(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
+    evaluate_locked();
+}
+
+bool thermal_alarm_valid(const ThermalAlarmConfig& cfg) {
+    return cfg.rampMinutes <= ALARM_MAX_MINUTES && cfg.shutoffMinutes <= ALARM_MAX_MINUTES &&
+           cfg.hour <= 23 && cfg.minute <= 59 && isfinite(cfg.targetTemp);
+}
+
+bool thermal_alarm_set(const ThermalAlarmConfig* cfg, bool persist, uint32_t occurrence) {
+    if (!thermal_alarm_valid(*cfg)) return false;
+    if (persist && (!storage_set_thermal_alarm(cfg->hour, cfg->minute, cfg->targetTemp, cfg->enabled) ||
+                    !storage_set_alarm_timings(cfg->rampMinutes, cfg->shutoffMinutes))) return false;
+    std::lock_guard<std::mutex> guard(alarmLock);
+    if (occurrence != UINT32_MAX) wakeEpoch = occurrence;
     config = *cfg;
-    alarmSnoozed = false;
-
-    storage_set_thermal_alarm(config.hour, config.minute,
-                              config.targetTemp, config.enabled);
-    storage_set_alarm_timings(config.rampMinutes, config.shutoffMinutes);
-
-    sys_log(LOG_INFO, "Thermal alarm set: %02d:%02d, %.1f°C, ramp %d min, shutoff %d min",
-            config.hour, config.minute, config.targetTemp, config.rampMinutes, config.shutoffMinutes);
+    lower_pin();
+    evaluate_locked();
+    return true;
 }
 
 void thermal_alarm_get(ThermalAlarmConfig* cfg) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     *cfg = config;
 }
 
 void thermal_alarm_enable(bool enable) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     config.enabled = enable;
-    alarmSnoozed = false;
+    evaluate_locked();
 
     storage_set_thermal_alarm(config.hour, config.minute,
                               config.targetTemp, config.enabled);
@@ -169,51 +114,58 @@ void thermal_alarm_enable(bool enable) {
 }
 
 bool thermal_alarm_is_enabled(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     return config.enabled;
 }
 
 bool thermal_alarm_is_active(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     return alarmActive;
 }
 
 float thermal_alarm_get_target(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     return currentTarget;
 }
 
 bool thermal_alarm_should_shutoff(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     return shouldShutoff;
 }
 
 void thermal_alarm_snooze(void) {
-    alarmSnoozed = true;
-    alarmActive = false;
-    currentTarget = NAN;
-
-    // Turn off alarm pin immediately
-    if (alarmPinActive) {
-        alarmPinActive = false;
-        digitalWrite(PIN_ALARM_OUT, LOW);
-    }
-
+    std::lock_guard<std::mutex> guard(alarmLock);
+    snoozedEpoch = wakeEpoch;
+    evaluate_locked();
     sys_log(LOG_INFO, "Thermal alarm snoozed");
 }
 
-void thermal_alarm_set_timings(uint8_t rampMinutes, uint8_t shutoffMinutes) {
+bool thermal_alarm_set_timings(uint32_t rampMinutes, uint32_t shutoffMinutes) {
+    if (rampMinutes > ALARM_MAX_MINUTES || shutoffMinutes > ALARM_MAX_MINUTES ||
+        !storage_set_alarm_timings(rampMinutes, shutoffMinutes)) return false;
+    std::lock_guard<std::mutex> guard(alarmLock);
     config.rampMinutes = rampMinutes;
     config.shutoffMinutes = shutoffMinutes;
-    storage_set_alarm_timings(rampMinutes, shutoffMinutes);
-    sys_log(LOG_INFO, "Alarm timings: ramp %d min, shutoff %d min", rampMinutes, shutoffMinutes);
+    lower_pin();
+    evaluate_locked();
+    sys_log(LOG_INFO, "Alarm timings: ramp %lu min, shutoff %lu min",
+            (unsigned long)rampMinutes, (unsigned long)shutoffMinutes);
+    return true;
 }
 
 // Alarm pin configuration functions
-void thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze) {
+bool thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze) {
+    if (!storage_set_alarm_pin(enabled, duration)) return false;
+    std::lock_guard<std::mutex> guard(alarmLock);
     alarmPinEnabled = enabled;
     alarmPinDuration = duration;
     (void)snooze;  // Snooze dismisses alarm entirely via thermal_alarm_snooze()
-    storage_set_alarm_pin(enabled, duration);
+    evaluate_locked();
     sys_log(LOG_INFO, "Alarm pin config: %s, %d sec", enabled ? "enabled" : "disabled", duration);
+    return true;
 }
 
 bool thermal_alarm_is_pin_active(void) {
+    std::lock_guard<std::mutex> guard(alarmLock);
     return alarmPinActive;
 }

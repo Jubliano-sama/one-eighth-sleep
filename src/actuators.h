@@ -37,6 +37,7 @@ void pump_set(bool on);
 // Pump tachometer
 uint16_t pump_get_rpm(void);
 bool pump_is_running(void);  // Returns true if RPM > minimum threshold
+bool pump_flow_permitted();
 bool pump_has_failed(void);  // Returns true if pump failure detected
 void pump_clear_failure(void); // Clear pump failure flag
 
@@ -53,6 +54,7 @@ ActuatorState actuators_get_state(void);
 
 // Emergency stop - immediately disable all outputs
 void actuators_emergency_stop(void);
+void actuators_clear_temp_inhibit(void);
 
 // Status LED control
 void status_led_set(bool on);

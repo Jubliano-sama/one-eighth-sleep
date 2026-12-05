@@ -2,6 +2,8 @@
 #define THERMAL_ALARM_H
 
 #include <Arduino.h>
+#include "config.h"
+void thermal_alarm_arm(uint32_t occurrence);
 
 // Thermal alarm configuration
 typedef struct {
@@ -9,8 +11,8 @@ typedef struct {
     uint8_t hour;             // Wake hour (0-23)
     uint8_t minute;           // Wake minute (0-59)
     float targetTemp;         // Temperature at wake time
-    uint8_t rampMinutes;      // How long before wake to start warming
-    uint8_t shutoffMinutes;   // How long after wake time before auto-shutoff
+    uint32_t rampMinutes;     // How long before wake to start warming
+    uint32_t shutoffMinutes;  // How long after wake time before auto-shutoff
 } ThermalAlarmConfig;
 
 // Initialize thermal alarm
@@ -18,9 +20,11 @@ void thermal_alarm_init(void);
 
 // Main loop (call periodically)
 void thermal_alarm_loop(void);
+void thermal_alarm_tick_pin();
 
 // Configure the alarm
-void thermal_alarm_set(const ThermalAlarmConfig* config);
+bool thermal_alarm_valid(const ThermalAlarmConfig& config);
+bool thermal_alarm_set(const ThermalAlarmConfig* config, bool persist = true, uint32_t occurrence = UINT32_MAX);
 void thermal_alarm_get(ThermalAlarmConfig* config);
 
 // Enable/disable
@@ -40,10 +44,10 @@ bool thermal_alarm_should_shutoff(void);
 void thermal_alarm_snooze(void);
 
 // Update ramp and shutoff timing without resetting alarm state
-void thermal_alarm_set_timings(uint8_t rampMinutes, uint8_t shutoffMinutes);
+bool thermal_alarm_set_timings(uint32_t rampMinutes, uint32_t shutoffMinutes);
 
 // Alarm pin configuration (buzzer/vibration at wake time)
-void thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze);
+bool thermal_alarm_set_pin_config(bool enabled, uint16_t duration, uint8_t snooze);
 bool thermal_alarm_is_pin_active(void);
 
 #endif // THERMAL_ALARM_H

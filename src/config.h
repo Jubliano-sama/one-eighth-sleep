@@ -23,6 +23,9 @@
 
 // -- Temperature Sensor (temperature.cpp) --
 #define PIN_ONEWIRE         26  // 1-Wire: DS18B20
+#define PIN_SENSOR_GND      25  // Digital out: MOSFET gate to cut sensor GND (0=off, 1=powered)
+                                // Wire: GPIO25 → gate, source → GND, drain → DS18B20 GND
+                                // Set to -1 if not wired up (disables power-cycle recovery)
 
 // -- TFT Display (display.cpp) --
 #define PIN_TFT_SCLK        18  // SPI clock (VSPI SCLK)
@@ -52,11 +55,11 @@
 #define TACH_PULSES_PER_REV 2       // Typical pump has 2 pulses per revolution
 #define TACH_UPDATE_INTERVAL_MS 1000 // Update RPM every second
 
-// --- Temperature Limits (Celsius) ---
-#define TEMP_MIN            5.0f    // Minimum allowed target
-#define TEMP_MAX            40.0f   // Maximum allowed target
-#define TEMP_SAFE_MIN       5.0f    // Emergency shutoff if below
-#define TEMP_SAFE_MAX       45.0f   // Emergency shutoff if above
+// --- Temperature Defaults (Celsius) ---
+#define TEMP_MIN            5.0f    // Factory default target minimum
+#define TEMP_MAX            40.0f   // Factory default target maximum
+#define TEMP_SAFE_MIN       5.0f    // Factory default emergency shutoff minimum
+#define TEMP_SAFE_MAX       45.0f   // Factory default emergency shutoff maximum
 #define TEMP_DEFAULT_TARGET 25.0f   // Default target temperature
 
 // --- PID Controller Defaults ---
@@ -80,6 +83,7 @@
 #define WIFI_AP_SSID        "EightSleep-Setup"
 #define WIFI_AP_PASSWORD    "sleepwell"
 #define WIFI_HOSTNAME       "eightsleep"
+#define WIFI_AP_RETRY_MS        60000UL
 #define WIFI_CONNECT_TIMEOUT_MS 10000
 
 // --- Web Server ---
@@ -90,6 +94,7 @@
 #define SCHEDULE_CHECK_INTERVAL_MS 30000  // Check schedule every 30s
 
 // --- Thermal Alarm ---
+#define ALARM_MAX_MINUTES 720U
 #define THERMAL_ALARM_RAMP_MINUTES 20  // Start warming 20 minutes before wake
 #define THERMAL_ALARM_SHUTOFF_MINUTES 30  // Auto-shutoff 30 minutes after wake time
 

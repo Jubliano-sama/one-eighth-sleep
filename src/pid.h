@@ -30,6 +30,8 @@ void pid_init(PIDConfig* config);
 // Set the target setpoint
 void pid_set_setpoint(float setpoint);
 float pid_get_setpoint(void);
+float pid_get_base_setpoint();
+void pid_apply_target(float target);
 
 // Enable/disable the controller
 void pid_enable(bool enable);
@@ -42,6 +44,7 @@ void pid_enable(bool enable);
 float pid_compute(float input);
 
 // Update PID gains (for tuning via web UI)
+inline bool pid_gain_valid(float gain) { return gain >= 0 && gain <= 10000; }
 void pid_set_gains(float kp, float ki, float kd);
 void pid_get_gains(float* kp, float* ki, float* kd);
 
@@ -59,7 +62,7 @@ void pid_set_feedforward(float heatGain, float coolGain);
 void pid_get_feedforward(float* heatGain, float* coolGain);
 
 // Ambient temperature (°C) used by feedforward calculation
-void pid_set_ambient(float temp);
+void pid_set_ambient(float temp, bool immediate = false);
 float pid_get_ambient(void);      // Raw measured value (for display)
 float pid_get_ambient_ema(void);  // EMA-smoothed (30min tau, for FF calculation)
 
